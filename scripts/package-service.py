@@ -39,10 +39,6 @@ WINDOWS_SYSTEM_DLLS = frozenset({
     "user32.dll", "userenv.dll", "winmm.dll", "ws2_32.dll",
 })
 WINDOWS_SYSTEM_PREFIXES = ("api-ms-win-", "ext-ms-win-")
-WINDOWS_MINGW_RUNTIME = re.compile(
-    r"^(?:libgcc_s_(?:seh|dw2|sjlj)-1|libwinpthread-1|libstdc\+\+-6|libatomic-1)\.dll$",
-    re.IGNORECASE,
-)
 PLATFORMS = ("darwin-arm64", "linux-arm64", "linux-x86_64", "windows-x86_64", "windows-arm64")
 
 
@@ -102,11 +98,37 @@ def binary_platform(path: Path, host_os: str) -> str:
         raise PackagingError(f"Unsupported ELF architecture in {path}: {fields}")
     if host_os == "windows":
         header = run("objdump", "-f", path)
-        if re.search(r"\b(?:pei?-x86-64|i386:x86-64)\b", header, re.IGNORECASE):
-            return "windows-x86_64"
-        if re.search(r"\b(?:pei?-aarch64|aarch64|arm64)\b", header, re.IGNORECASE):
-            return "windows-arm64"
-        raise PackagingError(f"Unsupported PE architecture in {path}: {header}")
+        lines = [line for line in header.splitlines() if line.strip()]
+        if len(lines) < 2:
+            raise PackagingError(f"Missing/truncated PE header in {path}: {header}")
+        fmt_match = re.search(r"(?:^|:\s+)file format\s+([A-Za-z0-9_.:-]+)\s*$", lines[0], re.IGNORECASE)
+        if not fmt_match:
+            raise PackagingError(f"Missing PE file format in {path}: {header}")
+        rest = "\n".join(lines[1:])
+        if re.search(r"(?:^|:\s+)file format\s+", rest, re.MULTILINE | re.IGNORECASE):
+            raise PackagingError(f"Ambiguous multi-object PE header in {path}: {header}")
+        arches = re.findall(r"^\s*architecture:\s*([A-Za-z0-9_.:-]+)(?:\s*,.*)?$", rest, re.MULTILINE | re.IGNORECASE)
+        if len(arches) != 1:
+            raise PackagingError(f"Missing/ambiguous PE architecture in {path}: {header}")
+        pe_formats = {
+            "pei-x86-64": "windows-x86_64",
+            "pe-x86-64": "windows-x86_64",
+            "pei-aarch64": "windows-arm64",
+            "pe-aarch64": "windows-arm64",
+            "pei-arm64": "windows-arm64",
+            "pe-arm64": "windows-arm64",
+        }
+        pe_arches = {
+            "i386:x86-64": "windows-x86_64",
+            "x86-64": "windows-x86_64",
+            "aarch64": "windows-arm64",
+            "arm64": "windows-arm64",
+        }
+        fmt_platform = pe_formats.get(fmt_match.group(1).lower())
+        arch_platform = pe_arches.get(arches[0].lower())
+        if fmt_platform and fmt_platform == arch_platform:
+            return fmt_platform
+        raise PackagingError(f"Unsupported/conflicting PE architecture in {path}: format={fmt_match.group(1)}, architecture={arches[0]}")
     raise PackagingError(f"Unsupported packaging host: {host_os}")
 
 
@@ -121,7 +143,9 @@ def dependency_name(path: str) -> str:
     for pattern, name in ((r"(?:lib)?ecl(?:\.|-)", "ecl"), (r"libgmp(?:\.|-)", "gmp"),
                           (r"lib(?:gc|cord|gccpp|gctba)(?:\.|-)", "bdw-gc"),
                           (r"libsodium(?:\.|-)", "libsodium"),
-                          (r"libffi(?:\.|-)", "libffi")):
+                          (r"libffi(?:\.|-)", "libffi"),
+                          (r"libwinpthread-\d+\.dll$", "winpthreads"),
+                          (r"(?:libgcc_s_(?:seh|dw2|sjlj)-1|libstdc\+\+-6|libatomic-1)\.dll$", "libgcc")):
         if re.match(pattern, base, re.IGNORECASE):
             return name
     raise PackagingError(f"Unknown dependency {path!r}; add reviewed license/source coverage before redistributing")
@@ -427,17 +451,14 @@ class WindowsBundler:
         for dll_name in self.info(source):
             if windows_system(dll_name):
                 continue
-            is_mingw_rt = bool(WINDOWS_MINGW_RUNTIME.fullmatch(dll_name))
-            if not is_mingw_rt:
-                dependency_name(dll_name)
+            dependency_name(dll_name)
             resolved = self.resolve(dll_name, source)
             key = dll_name.lower()
             previous = self.names.setdefault(key, resolved)
             if previous != resolved:
                 raise PackagingError(f"Dependency basename collision: {dll_name}")
             if resolved not in self.copied:
-                if not is_mingw_rt:
-                    self.origins.append(resolved)
+                self.origins.append(resolved)
                 self.visit(resolved, self.root / resolved.name)
 
     def bundle(self) -> list[Path]:
@@ -453,8 +474,7 @@ class WindowsBundler:
             for dll_name in self.info(path):
                 if windows_system(dll_name):
                     continue
-                if not WINDOWS_MINGW_RUNTIME.fullmatch(dll_name):
-                    dependency_name(dll_name)
+                dependency_name(dll_name)
                 if dll_name.lower() not in bundled:
                     raise PackagingError(f"Missing bundled Windows DLL {dll_name} in {path}")
 

@@ -34,5 +34,19 @@
     "source": "https://github.com/libffi/libffi/releases/download/v{version}/libffi-{version}.tar.gz",
     "licenses": ["LICENSE"],
     "sha256": {}
+  },
+  "winpthreads": {
+    "name": "mingw-w64 winpthreads (Windows runtime)",
+    "license": "MIT AND BSD-3-Clause-Clear",
+    "source": "https://sourceforge.net/projects/mingw-w64/files/mingw-w64/mingw-w64-release/mingw-w64-v{version}.tar.bz2",
+    "licenses": ["mingw-w64-libraries/winpthreads/COPYING"],
+    "sha256": {}
+  },
+  "libgcc": {
+    "name": "GNU Compiler Collection runtime libraries (Windows MinGW runtime)",
+    "license": "GPL-3.0-or-later WITH GCC-exception-3.1",
+    "source": "https://ftp.gnu.org/gnu/gcc/gcc-{version}/gcc-{version}.tar.xz",
+    "licenses": ["COPYING3", "COPYING.RUNTIME"],
+    "sha256": {}
   }
 }

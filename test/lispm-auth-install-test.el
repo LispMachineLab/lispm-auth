@@ -6,7 +6,10 @@
 (defun lispm-auth-install-test--archive (file name &optional kind)
   "Write a small USTAR archive with NAME and KIND to FILE, using Python."
   (unless (zerop (call-process
-                 (or (executable-find "python3") (ert-skip "Python unavailable"))
+                 (or (if (eq system-type 'windows-nt)
+                         (or (executable-find "python") (executable-find "python3"))
+                       (or (executable-find "python3") (executable-find "python")))
+                     (ert-skip "Python unavailable"))
                  nil nil nil "-c"
                  (concat "import io,sys,tarfile; "
                          "t=tarfile.open(sys.argv[1],'w:gz',format=tarfile.USTAR_FORMAT); "

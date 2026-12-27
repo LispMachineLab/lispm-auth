@@ -113,50 +113,8 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  build-windows:
-    # MSYS2 does not package ECL; keep manual until Windows ECL build-from-source is wired.
-    if: github.event_name == 'workflow_dispatch'
-    needs: prepare
-    runs-on: windows-latest
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-      PLATFORM: windows-x86_64
-    defaults:
-      run:
-        shell: msys2 {0}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-ecl
-            mingw-w64-ucrt-x86_64-libsodium
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-binutils
-            mingw-w64-ucrt-x86_64-python
-            make
-      - name: Build and test Windows service
-        run: |
-          SODIUM_PREFIX="$(cygpath -m "$MINGW_PREFIX")" ecl --norc --load common-lisp/build.lisp
-          LISPM_AUTH_SERVICE="$PWD/build/lispm-auth-service.exe" python3 common-lisp/test.py
-      - name: Package and audit Windows runtime closure
-        run: |
-          python3 scripts/package-service.py \
-            --binary "$PWD/build/lispm-auth-service.exe" \
-            --version "$VERSION" \
-            --platform "$PLATFORM" \
-            --output dist
-          mkdir -p build/relocated
-          tar -xzf "dist/lispm-auth-service-$VERSION-$PLATFORM.tar.gz" -C build/relocated
-          python3 scripts/package-service.py --audit build/relocated --platform "$PLATFORM"
-          LISPM_AUTH_SERVICE="$PWD/build/relocated/lispm-auth-service.exe" python3 common-lisp/test.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: service-windows-x86_64
-          path: dist/*
-          if-no-files-found: error
+  # Windows service binary builds (windows-x86_64 / windows-arm64) will be added
+  # once a Windows ECL toolchain is provisioned (MSYS2 does not package ECL).
 
   assemble:
     needs: [prepare, build]

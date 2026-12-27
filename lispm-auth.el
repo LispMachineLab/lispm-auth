@@ -414,6 +414,14 @@ does only when it was told to with
           (entry (and (cdr entry) t))
           (t (and (memq app lispm-auth-required-by-default) t)))))
 
+(defun lispm-auth--set-file-modes (file mode)
+  "Set FILE's permission bits to MODE.
+On Windows, where POSIX mode bits are only partially supported, ignore
+errors; on POSIX platforms, propagate any failure."
+  (if (eq system-type 'windows-nt)
+      (ignore-errors (set-file-modes file mode))
+    (set-file-modes file mode)))
+
 (defun lispm-auth--write-apps (apps)
   "Write APPS, the applications' declarations, atomically."
   (let* ((directory (lispm-auth--ensure-directory))
@@ -426,7 +434,7 @@ does only when it was told to with
             (insert ";; `lispm' always does.  Change these in LispM's Control Panels.\n")
             (prin1 apps (current-buffer))
             (insert "\n"))
-          (ignore-errors (set-file-modes temporary #o600))
+          (lispm-auth--set-file-modes temporary #o600)
           (rename-file temporary file t)
           (setq lispm-auth--apps apps
                 lispm-auth--apps-time
@@ -686,7 +694,7 @@ resetting, and return t when reset or nil when cancelled."
   (let ((directory (file-name-as-directory (expand-file-name lispm-auth-directory))))
     (unless (file-directory-p directory)
       (make-directory directory t)
-      (ignore-errors (set-file-modes directory #o700)))
+      (lispm-auth--set-file-modes directory #o700))
     directory))
 
 ;;;; The password page
@@ -2158,11 +2166,11 @@ No external archiver, symlinks, hardlinks, devices or archive extensions."
                 (make-directory (file-name-directory file) t)
                 (let ((coding-system-for-write 'no-conversion))
                   (write-region start (+ start size) file nil 'silent))
-                (ignore-errors
-                  (set-file-modes file
-                                  (if (equal name (lispm-auth--service-binary-name))
-                                      #o700
-                                    #o600))))
+                (lispm-auth--set-file-modes
+                 file
+                 (if (equal name (lispm-auth--service-binary-name))
+                     #o700
+                   #o600)))
               (setq position (+ start (* 512 (/ (+ size 511) 512)))))))))))
 
 (defun lispm-auth--download-service (url file)
@@ -2330,7 +2338,7 @@ A failure leaves FILE as it was."
             (insert ciphertext)
             (let ((coding-system-for-write 'no-conversion))
               (write-region (point-min) (point-max) temporary nil 'silent)))
-          (ignore-errors (set-file-modes temporary #o600))
+          (lispm-auth--set-file-modes temporary #o600)
           (rename-file temporary file t)
           file)
       (when (file-exists-p temporary)
@@ -2424,7 +2432,7 @@ Checks without decrypting the ciphertext or extending the auto-lock timer."
          (directory (lispm-auth--secrets-directory)))
     (unless (file-directory-p directory)
       (make-directory directory t)
-      (ignore-errors (set-file-modes directory #o700)))
+      (lispm-auth--set-file-modes directory #o700))
     (lispm-auth--write-ciphertext
      (lispm-auth--service "encrypt" lispm-auth--data-key
                                     (lispm-auth--hex id)

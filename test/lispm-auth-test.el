@@ -169,25 +169,29 @@ An explicitly supplied but invalid executable is an error, not a skip."
                                    (lispm-auth-test--file-bytes file))))
             (directory-files-recursively directory "\\`[^.]")))
 
+(defun lispm-auth-test--python ()
+  "Return the Python executable path, or skip the test if unavailable."
+  (or (if (eq system-type 'windows-nt)
+          (or (executable-find "python") (executable-find "python3"))
+        (or (executable-find "python3") (executable-find "python")))
+      (ert-skip "Python unavailable")))
+
 (defmacro lispm-auth-test--fake-service (code &rest body)
   "Run BODY with a Python process emitting CODE instead of the service."
   (declare (indent 1))
   `(let ((original (symbol-function 'make-process))
-         (lispm-auth-service-program
-          (or (executable-find "python3") (ert-skip "Python unavailable"))))
+         (lispm-auth-service-program (lispm-auth-test--python)))
      (cl-letf (((symbol-function 'make-process)
                 (lambda (&rest args)
                   (setq args (plist-put args :command
-                                        (list (or (executable-find "python3")
-                                                  (ert-skip "Python unavailable"))
+                                        (list (lispm-auth-test--python)
                                               "-c" ,code)))
                   (apply original args))))
        ,@body)))
 
 (ert-deftest lispm-auth-test-service-resolver-explicit-path ()
   "Only an absolute local executable can be explicitly selected."
-  (let ((lispm-auth-service-program (or (executable-find "python3")
-                                        (ert-skip "Python unavailable"))))
+  (let ((lispm-auth-service-program (lispm-auth-test--python)))
     (should (equal (lispm-auth--service-program) lispm-auth-service-program)))
   (dolist (program '("sh" "./lispm-auth-service" "/no-such-service" ""))
     (let ((lispm-auth-service-program program))
@@ -263,6 +267,17 @@ An explicitly supplied but invalid executable is an error, not a skip."
       "import sys; sys.stdin.readline(); sys.stdout.buffer.write(b'error\\tinvalid\\r\\n')"
     (should-error (lispm-auth--service "random") :type 'lispm-auth-service-error)))
 
+(ert-deftest lispm-auth-test-set-file-modes ()
+  "Ignore `set-file-modes' errors only on Windows; propagate them on POSIX."
+  (cl-letf (((symbol-function 'set-file-modes)
+             (lambda (_file _mode) (signal 'file-error '("Permission denied")))))
+    (let ((system-type 'windows-nt))
+      (should-not (lispm-auth--set-file-modes "/tmp/example" #o600)))
+    (dolist (os '(darwin gnu/linux))
+      (let ((system-type os))
+        (should-error (lispm-auth--set-file-modes "/tmp/example" #o600)
+                      :type 'file-error)))))
+
 (ert-deftest lispm-auth-test-intel-macos-unsupported ()
   "Intel macOS cannot install or run a service, even with an explicit path."
   (let ((system-type 'darwin)
@@ -317,8 +332,7 @@ An explicitly supplied but invalid executable is an error, not a skip."
     (should-not (lispm-auth--service-platform))
     (should-error (lispm-auth--service-program) :type 'lispm-auth-unavailable))
   (let ((system-type 'berkeley-unix)
-        (lispm-auth-service-program (or (executable-find "python3")
-                                        (ert-skip "Python unavailable"))))
+        (lispm-auth-service-program (lispm-auth-test--python)))
     (should (equal (lispm-auth--service-program) lispm-auth-service-program)))
   (let ((system-type 'gnu/linux)
         (system-configuration "riscv64-unknown-linux-gnu"))
@@ -377,12 +391,11 @@ An explicitly supplied but invalid executable is an error, not a skip."
 
 (ert-deftest lispm-auth-test-service-quit-cleans-processes ()
   (let ((original (symbol-function 'make-process)) (child nil)
-        (lispm-auth-service-program
-         (or (executable-find "python3") (ert-skip "Python unavailable"))))
+        (lispm-auth-service-program (lispm-auth-test--python)))
     (cl-letf (((symbol-function 'make-process)
                (lambda (&rest args)
                  (setq args (plist-put args :command
-                                       (list (executable-find "python3") "-c"
+                                       (list (lispm-auth-test--python) "-c"
                                              "import time; time.sleep(10)")))
                  (setq child (apply original args))))
               ((symbol-function 'accept-process-output)
