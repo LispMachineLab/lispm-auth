@@ -24,7 +24,7 @@
     "name": "libsodium (including the statically linked service copy)",
     "license": "ISC",
     "source": "https://download.libsodium.org/libsodium/releases/libsodium-{version}.tar.gz",
-    "source_overrides": {"1.0.18": "https://download.libsodium.org/libsodium/releases/old/libsodium-1.0.18.tar.gz"},
+    "source_overrides": {"1.0.18": "https://github.com/jedisct1/libsodium/releases/download/1.0.18-RELEASE/libsodium-1.0.18.tar.gz"},
     "licenses": ["LICENSE"],
     "sha256": {"1.0.22": "adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349"}
   },
