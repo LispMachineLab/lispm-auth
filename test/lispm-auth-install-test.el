@@ -6,7 +6,10 @@
 (defun lispm-auth-install-test--archive (file name &optional kind)
   "Write a small USTAR archive with NAME and KIND to FILE, using Python."
   (unless (zerop (call-process
-                 (or (executable-find "python3") (ert-skip "Python unavailable"))
+                 (or (if (eq system-type 'windows-nt)
+                         (or (executable-find "python") (executable-find "python3"))
+                       (or (executable-find "python3") (executable-find "python")))
+                     (ert-skip "Python unavailable"))
                  nil nil nil "-c"
                  (concat "import io,sys,tarfile; "
                          "t=tarfile.open(sys.argv[1],'w:gz',format=tarfile.USTAR_FORMAT); "
@@ -33,7 +36,7 @@
 
 (ert-deftest lispm-auth-install-test-checksum-before-extraction ()
   (lispm-auth-install-test--temporary
-    (lispm-auth-install-test--archive archive "lispm-auth-service")
+    (lispm-auth-install-test--archive archive (lispm-auth--service-binary-name))
     (let ((lispm-auth-service-sha256
            (list (cons (lispm-auth--service-platform) (make-string 64 ?0)))))
       (cl-letf (((symbol-function 'lispm-auth--extract-service)
@@ -61,7 +64,7 @@
 
 (ert-deftest lispm-auth-install-test-atomic-activation-and-no-overwrite ()
   (lispm-auth-install-test--temporary
-    (lispm-auth-install-test--archive archive "lispm-auth-service")
+    (lispm-auth-install-test--archive archive (lispm-auth--service-binary-name))
     (let* ((platform (lispm-auth--service-platform))
            (lispm-auth-service-sha256
             (list (cons platform (with-temp-buffer
@@ -75,7 +78,7 @@
       (cl-letf (((symbol-function 'lispm-auth--service)
                  (lambda (&rest _) (make-string 64 ?0))))
         (lispm-auth-install-service archive))
-      (let ((program (expand-file-name "lispm-auth-service"
+      (let ((program (expand-file-name (lispm-auth--service-binary-name)
                                       (lispm-auth--installed-service-directory platform))))
         (should (file-executable-p program))
         (let ((lispm-auth-service-program nil)
@@ -95,7 +98,7 @@
 
 (ert-deftest lispm-auth-install-test-corrupted-header ()
   (lispm-auth-install-test--temporary
-    (lispm-auth-install-test--archive archive "lispm-auth-service")
+    (lispm-auth-install-test--archive archive (lispm-auth--service-binary-name))
     (with-temp-buffer
       (set-buffer-multibyte nil)
       (insert-file-contents-literally archive)

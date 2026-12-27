@@ -1,0 +1,36 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-emacs:
+    name: Windows Emacs 30.1
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jcs090218/setup-emacs-windows@master
+        with:
+          version: '30.1'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Byte-compile
+        shell: pwsh
+        run: |
+          emacs -Q --batch -L . --eval "(setq byte-compile-error-on-warn t)" -f batch-byte-compile lispm-auth.el
+          Remove-Item -Force -ErrorAction SilentlyContinue *.elc
+      - name: ERT Windows tests
+        shell: pwsh
+        run: |
+          emacs -Q --batch -L . -l test/lispm-auth-test.el -l test/lispm-auth-install-test.el --eval '(ert-run-tests-batch-and-exit (quote (or lispm-auth-test-service-resolver-explicit-path lispm-auth-test-service-resolver-package-artifact lispm-auth-test-service-platforms lispm-auth-test-service-binary-name lispm-auth-test-sans-serif-family lispm-auth-test-service-crlf-normalization lispm-auth-test-set-file-modes lispm-auth-test-service-framing-and-limits lispm-auth-test-service-failures-not-wrong-password lispm-auth-test-service-quit-cleans-processes "\\`lispm-auth-install-test-")))'
+      - name: Python packaging tests
+        shell: pwsh
+        run: |
+          python -m unittest discover -s test -p "test_*.py"

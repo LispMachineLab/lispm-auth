@@ -169,25 +169,29 @@ An explicitly supplied but invalid executable is an error, not a skip."
                                    (lispm-auth-test--file-bytes file))))
             (directory-files-recursively directory "\\`[^.]")))
 
+(defun lispm-auth-test--python ()
+  "Return the Python executable path, or skip the test if unavailable."
+  (or (if (eq system-type 'windows-nt)
+          (or (executable-find "python") (executable-find "python3"))
+        (or (executable-find "python3") (executable-find "python")))
+      (ert-skip "Python unavailable")))
+
 (defmacro lispm-auth-test--fake-service (code &rest body)
   "Run BODY with a Python process emitting CODE instead of the service."
   (declare (indent 1))
   `(let ((original (symbol-function 'make-process))
-         (lispm-auth-service-program
-          (or (executable-find "python3") (ert-skip "Python unavailable"))))
+         (lispm-auth-service-program (lispm-auth-test--python)))
      (cl-letf (((symbol-function 'make-process)
                 (lambda (&rest args)
                   (setq args (plist-put args :command
-                                        (list (or (executable-find "python3")
-                                                  (ert-skip "Python unavailable"))
+                                        (list (lispm-auth-test--python)
                                               "-c" ,code)))
                   (apply original args))))
        ,@body)))
 
 (ert-deftest lispm-auth-test-service-resolver-explicit-path ()
   "Only an absolute local executable can be explicitly selected."
-  (let ((lispm-auth-service-program (or (executable-find "python3")
-                                        (ert-skip "Python unavailable"))))
+  (let ((lispm-auth-service-program (lispm-auth-test--python)))
     (should (equal (lispm-auth--service-program) lispm-auth-service-program)))
   (dolist (program '("sh" "./lispm-auth-service" "/no-such-service" ""))
     (let ((lispm-auth-service-program program))
@@ -202,20 +206,22 @@ An explicitly supplied but invalid executable is an error, not a skip."
           (expand-file-name "installed/" lispm-auth--package-directory)))
     (unwind-protect
         (let* ((platform (lispm-auth--service-platform))
+               (binary (lispm-auth--service-binary-name))
                (file (and platform (expand-file-name
-                                    (concat "prebuilt/" platform "/lispm-auth-service")
+                                    (concat "prebuilt/" platform "/" binary)
                                     lispm-auth--package-directory))))
           (should-error (lispm-auth--service-program) :type 'lispm-auth-unavailable)
           (when platform
             (make-directory (file-name-directory file) t)
             (with-temp-file file (insert "#!/bin/sh\nexit 0\n"))
-            (should-error (lispm-auth--service-program) :type 'lispm-auth-unavailable)
-            (set-file-modes file #o700)
+            (unless (eq system-type 'windows-nt)
+              (should-error (lispm-auth--service-program) :type 'lispm-auth-unavailable))
+            (ignore-errors (set-file-modes file #o700))
             (should (equal (lispm-auth--service-program) file))))
       (delete-directory lispm-auth--package-directory t))))
 
 (ert-deftest lispm-auth-test-service-platforms ()
-  "Recognize ARM64 aliases without treating other architectures as supported."
+  "Recognize supported OS/architecture pairs and reject unsupported ones."
   (dolist (case '((darwin "aarch64-apple-darwin" "darwin-arm64")
                   (darwin "arm64-apple-darwin" "darwin-arm64")
                   (darwin "x86_64-apple-darwin" nil)
@@ -223,10 +229,54 @@ An explicitly supplied but invalid executable is an error, not a skip."
                   (gnu/linux "arm64-unknown-linux-gnu" "linux-arm64")
                   (gnu/linux "x86_64-pc-linux-gnu" "linux-x86_64")
                   (gnu/linux "armv7l-unknown-linux-gnueabihf" nil)
-                  (gnu/linux "riscv64-unknown-linux-gnu" nil)))
+                  (gnu/linux "riscv64-unknown-linux-gnu" nil)
+                  (windows-nt "x86_64-w64-mingw32" "windows-x86_64")
+                  (windows-nt "aarch64-w64-mingw32" "windows-arm64")
+                  (windows-nt "arm64-w64-mingw32" "windows-arm64")
+                  (windows-nt "i686-w64-mingw32" nil)))
     (let ((system-type (nth 0 case))
           (system-configuration (nth 1 case)))
       (should (equal (lispm-auth--service-platform) (nth 2 case))))))
+
+(ert-deftest lispm-auth-test-service-binary-name ()
+  "Use `.exe' suffix on Windows and bare name elsewhere."
+  (let ((system-type 'windows-nt))
+    (should (equal (lispm-auth--service-binary-name) "lispm-auth-service.exe")))
+  (dolist (os '(darwin gnu/linux))
+    (let ((system-type os))
+      (should (equal (lispm-auth--service-binary-name) "lispm-auth-service")))))
+
+(ert-deftest lispm-auth-test-sans-serif-family ()
+  "Select a platform-appropriate sans-serif font family."
+  (let ((system-type 'windows-nt))
+    (should (equal (lispm-auth--sans-serif-family) "Segoe UI")))
+  (let ((system-type 'darwin))
+    (should (equal (lispm-auth--sans-serif-family) "Helvetica Neue")))
+  (let ((system-type 'gnu/linux))
+    (should (equal (lispm-auth--sans-serif-family) "Sans"))))
+
+(ert-deftest lispm-auth-test-service-crlf-normalization ()
+  "Normalize Windows CRLF line endings in service responses."
+  (lispm-auth-test--fake-service
+      "import sys; sys.stdin.readline(); sys.stdout.buffer.write(b'ok\\t6162\\r\\n')"
+    (should (equal (lispm-auth--service "random") "6162")))
+  (lispm-auth-test--fake-service
+      "import sys; sys.stdin.readline(); sys.stdout.buffer.write(b'error\\tauth\\r\\n')"
+    (should-error (lispm-auth--service "random") :type 'lispm-auth-service-auth-error))
+  (lispm-auth-test--fake-service
+      "import sys; sys.stdin.readline(); sys.stdout.buffer.write(b'error\\tinvalid\\r\\n')"
+    (should-error (lispm-auth--service "random") :type 'lispm-auth-service-error)))
+
+(ert-deftest lispm-auth-test-set-file-modes ()
+  "Ignore `set-file-modes' errors only on Windows; propagate them on POSIX."
+  (cl-letf (((symbol-function 'set-file-modes)
+             (lambda (_file _mode) (signal 'file-error '("Permission denied")))))
+    (let ((system-type 'windows-nt))
+      (should-not (lispm-auth--set-file-modes "/tmp/example" #o600)))
+    (dolist (os '(darwin gnu/linux))
+      (let ((system-type os))
+        (should-error (lispm-auth--set-file-modes "/tmp/example" #o600)
+                      :type 'file-error)))))
 
 (ert-deftest lispm-auth-test-intel-macos-unsupported ()
   "Intel macOS cannot install or run a service, even with an explicit path."
@@ -278,9 +328,12 @@ An explicitly supplied but invalid executable is an error, not a skip."
 
 (ert-deftest lispm-auth-test-service-resolver-unsupported-platform ()
   (let ((lispm-auth-service-program nil)
-        (system-type 'windows-nt))
+        (system-type 'berkeley-unix))
     (should-not (lispm-auth--service-platform))
     (should-error (lispm-auth--service-program) :type 'lispm-auth-unavailable))
+  (let ((system-type 'berkeley-unix)
+        (lispm-auth-service-program (lispm-auth-test--python)))
+    (should (equal (lispm-auth--service-program) lispm-auth-service-program)))
   (let ((system-type 'gnu/linux)
         (system-configuration "riscv64-unknown-linux-gnu"))
     (should-not (lispm-auth--service-platform))))
@@ -338,12 +391,11 @@ An explicitly supplied but invalid executable is an error, not a skip."
 
 (ert-deftest lispm-auth-test-service-quit-cleans-processes ()
   (let ((original (symbol-function 'make-process)) (child nil)
-        (lispm-auth-service-program
-         (or (executable-find "python3") (ert-skip "Python unavailable"))))
+        (lispm-auth-service-program (lispm-auth-test--python)))
     (cl-letf (((symbol-function 'make-process)
                (lambda (&rest args)
                  (setq args (plist-put args :command
-                                       (list (executable-find "python3") "-c"
+                                       (list (lispm-auth-test--python) "-c"
                                              "import time; time.sleep(10)")))
                  (setq child (apply original args))))
               ((symbol-function 'accept-process-output)

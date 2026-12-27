@@ -32,6 +32,10 @@ class PackagingTests(unittest.TestCase):
                 self.assertEqual(pkg.binary_platform(Path("service"), "linux"), "linux-" + architecture)
         with patch.object(pkg, "run", return_value="arm64"):
             self.assertEqual(pkg.binary_platform(Path("service"), "darwin"), "darwin-arm64")
+        for header, expected in (("service.exe:     file format pei-x86-64\narchitecture: i386:x86-64\n", "windows-x86_64"),
+                                 ("service.exe:     file format pei-aarch64\narchitecture: aarch64\n", "windows-arm64")):
+            with self.subTest(header=header), patch.object(pkg, "run", return_value=header):
+                self.assertEqual(pkg.binary_platform(Path("service.exe"), "windows"), expected)
 
     def test_binary_platform_rejects_unsupported_or_ambiguous_headers(self):
         for header in ("", "ELF Header:\n  Machine: AArch64\n", self.elf_header("RISC-V"),
@@ -44,6 +48,18 @@ class PackagingTests(unittest.TestCase):
             with self.subTest(architectures=architectures), patch.object(pkg, "run", return_value=architectures):
                 with self.assertRaises(pkg.PackagingError):
                     pkg.binary_platform(Path("service"), "darwin")
+        for header in (
+            "",
+            "C:\\build\\windows-arm64\\legacy.dll:     file format pei-i386\narchitecture: i386, flags 0x00000102:\n",
+            "C:\\build\\windows-x86-64\\legacy.dll:     file format pei-i386\narchitecture: i386, flags 0x00000102:\n",
+            "service.exe:     file format pei-x86-64\narchitecture: aarch64, flags 0x0000013a:\n",
+            "service.exe:     file format pei-aarch64\narchitecture: i386:x86-64\n",
+            "service.exe:     file format pei-x86-64\n",
+            "a.dll: file format pei-x86-64\narchitecture: i386:x86-64\nb.dll: file format pei-x86-64\narchitecture: i386:x86-64\n",
+        ):
+            with self.subTest(pe_header=header), patch.object(pkg, "run", return_value=header):
+                with self.assertRaises(pkg.PackagingError):
+                    pkg.binary_platform(Path("C:/build/windows-arm64/legacy.dll"), "windows")
 
     def test_explicit_platform_requires_matching_architecture(self):
         for platform in ("linux-x86_64", "darwin-arm64"):
@@ -150,13 +166,83 @@ class PackagingTests(unittest.TestCase):
                         bundler.audit()
 
     def test_dependency_allowlist(self):
-        for library, expected in (("libecl.26.5.dylib", "ecl"), ("libgmp.so.10", "gmp"),
+        for library, expected in (("libecl.26.5.dylib", "ecl"), ("ecl.dll", "ecl"), ("libgmp.so.10", "gmp"),
                                   ("libgc.1.dylib", "bdw-gc"), ("libsodium.so.23", "libsodium"),
-                                  ("libffi.so.8", "libffi")):
+                                  ("libffi.so.8", "libffi"), ("libwinpthread-1.dll", "winpthreads"),
+                                  ("libgcc_s_seh-1.dll", "libgcc"), ("libstdc++-6.dll", "libgcc"),
+                                  ("libatomic-1.dll", "libgcc")):
             self.assertEqual(pkg.dependency_name(library), expected)
-        for library in ("libssl.so.3", "libgmpxx.so.4", "libgc_unknown.dylib", "libunknown.dylib"):
+        for library in ("libssl.so.3", "libgmpxx.so.4", "libgc_unknown.dylib", "libunknown.dylib",
+                        "libgcc_s.so.1", "libwinpthread.so.1"):
             with self.assertRaises(pkg.PackagingError):
                 pkg.dependency_name(library)
+
+    def test_windows_system_allowlist_and_bundler(self):
+        for dll in ("KERNEL32.dll", "ucrtbase.dll", "msvcrt.dll", "ntdll.dll",
+                    "WS2_32.dll", "advapi32.dll", "bcrypt.dll", "user32.dll",
+                    "shell32.dll", "api-ms-win-crt-runtime-l1-1-0.dll"):
+            self.assertTrue(pkg.windows_system(dll))
+        for dll in ("ecl.dll", "libgmp-10.dll", "libgc-1.dll", "libwinpthread-1.dll", "libgcc_s_seh-1.dll"):
+            self.assertFalse(pkg.windows_system(dll))
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src = base / "src"
+            root = base / "root"
+            src.mkdir()
+            root.mkdir()
+            exe = src / "lispm-auth-service.exe"
+            ecl = src / "ecl.dll"
+            winpthread = src / "libwinpthread-1.dll"
+            libgcc = src / "libgcc_s_seh-1.dll"
+            for p in (exe, ecl, winpthread, libgcc):
+                p.write_bytes(b"MZ")
+            pe_header = "service.exe:     file format pei-x86-64\narchitecture: i386:x86-64, flags 0x0000013a:\n"
+            imports = {
+                str(exe.resolve()): "DLL Name: KERNEL32.dll\nDLL Name: ecl.dll\n",
+                str(ecl.resolve()): "DLL Name: ucrtbase.dll\nDLL Name: libwinpthread-1.dll\nDLL Name: libgcc_s_seh-1.dll\n",
+                str(winpthread.resolve()): "DLL Name: KERNEL32.dll\n",
+                str(libgcc.resolve()): "DLL Name: KERNEL32.dll\n",
+                str((root / "lispm-auth-service.exe").resolve()): "DLL Name: KERNEL32.dll\nDLL Name: ecl.dll\n",
+                str((root / "ecl.dll").resolve()): "DLL Name: ucrtbase.dll\nDLL Name: libwinpthread-1.dll\nDLL Name: libgcc_s_seh-1.dll\n",
+                str((root / "libwinpthread-1.dll").resolve()): "DLL Name: KERNEL32.dll\n",
+                str((root / "libgcc_s_seh-1.dll").resolve()): "DLL Name: KERNEL32.dll\n",
+            }
+            def fake_run(*args):
+                if args[:2] == ("objdump", "-f"):
+                    return pe_header
+                if args[:2] == ("objdump", "-p"):
+                    return imports[str(Path(args[2]).resolve())]
+                if args[0] == "ldd":
+                    return ""
+                raise AssertionError(f"unexpected command: {args}")
+            with patch.object(pkg, "run", side_effect=fake_run):
+                bundler = pkg.WindowsBundler(exe, root)
+                origins = bundler.bundle()
+            self.assertEqual(origins, [ecl.resolve(), winpthread.resolve(), libgcc.resolve()])
+            self.assertTrue((root / "lispm-auth-service.exe").is_file())
+            self.assertTrue((root / "ecl.dll").is_file())
+            self.assertTrue((root / "libwinpthread-1.dll").is_file())
+            self.assertTrue((root / "libgcc_s_seh-1.dll").is_file())
+            # Verify licenses() covers every redistributed Windows DLL including MinGW runtimes.
+            registry = json.loads(pkg.REGISTRY.read_text())
+            dep_roots = {}
+            dep_versions = {"ecl": "26.5.5", "libsodium": "1.0.22", "winpthreads": "12.0.0", "libgcc": "14.2.0"}
+            for name in dep_versions:
+                droot = base / f"dep-{name}"
+                droot.mkdir()
+                for rel in registry[name]["licenses"]:
+                    lpath = droot / rel
+                    lpath.parent.mkdir(parents=True, exist_ok=True)
+                    lpath.write_text(f"{name} license text\n" * 10)
+                dep_roots[name] = str(droot)
+            notices = pkg.licenses(root, origins, registry, dep_roots, dep_versions)
+            by_dep = {n["dependency"]: n for n in notices}
+            self.assertEqual(set(by_dep), {"ecl", "libsodium", "winpthreads", "libgcc"})
+            self.assertEqual(by_dep["winpthreads"]["libraries"], ["libwinpthread-1.dll"])
+            self.assertEqual(by_dep["libgcc"]["libraries"], ["libgcc_s_seh-1.dll"])
+            self.assertTrue((root / "licenses/winpthreads/mingw-w64-libraries_winpthreads_COPYING").is_file())
+            self.assertTrue((root / "licenses/libgcc/COPYING3").is_file())
+            self.assertTrue((root / "licenses/libgcc/COPYING.RUNTIME").is_file())
 
     def test_mac_system_allowlist(self):
         self.assertTrue(pkg.mac_system("/usr/lib/libSystem.B.dylib"))
@@ -269,11 +355,14 @@ Load command 3
 
     def test_registry_contains_required_actual_license_files(self):
         registry = json.loads(pkg.REGISTRY.read_text())
-        self.assertEqual(set(registry), {"ecl", "gmp", "bdw-gc", "libsodium", "libffi"})
+        self.assertEqual(set(registry), {"ecl", "gmp", "bdw-gc", "libsodium", "libffi", "winpthreads", "libgcc"})
         self.assertIn("COPYING", registry["ecl"]["licenses"])
         self.assertIn("COPYING.LESSERv3", registry["gmp"]["licenses"])
         self.assertIn("COPYINGv2", registry["gmp"]["licenses"])
         self.assertIn("LICENSE", registry["libsodium"]["licenses"])
+        self.assertIn("mingw-w64-libraries/winpthreads/COPYING", registry["winpthreads"]["licenses"])
+        self.assertIn("COPYING3", registry["libgcc"]["licenses"])
+        self.assertIn("COPYING.RUNTIME", registry["libgcc"]["licenses"])
 
 
 class NativeBundlingTests(unittest.TestCase):

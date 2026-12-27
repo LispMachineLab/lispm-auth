@@ -113,6 +113,9 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # Windows service binary builds (windows-x86_64 / windows-arm64) will be added
+  # once a Windows ECL toolchain is provisioned (MSYS2 does not package ECL).
+
   assemble:
     needs: [prepare, build]
     runs-on: ubuntu-22.04

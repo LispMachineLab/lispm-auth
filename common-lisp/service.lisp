@@ -3,7 +3,20 @@
 (in-package #:lispm-auth-service)
 
 ;; Extract checked foreign-data pointers explicitly at the static FFI boundary.
-(ffi:clines "#include <sodium.h>" "#include <string.h>")
+(ffi:clines "#include <sodium.h>"
+            "#include <string.h>"
+            "#ifdef _WIN32"
+            "#include <fcntl.h>"
+            "#include <io.h>"
+            "#include <stdio.h>"
+            "#endif")
+(defun configure-stdio ()
+  (ffi:c-inline () () :void
+    "#ifdef _WIN32
+_setmode(_fileno(stdin), _O_BINARY);
+_setmode(_fileno(stdout), _O_BINARY);
+#endif"
+    :one-liner nil))
 (defun sodium-init ()
   (ffi:c-inline () () :int "sodium_init()" :one-liner t))
 (defun randombytes-buf (p n)
@@ -156,6 +169,7 @@
         *trace-output* (make-broadcast-stream)
         *debugger-hook* (lambda (condition hook)
                          (declare (ignore condition hook)) (ext:quit 1)))
+  (configure-stdio)
   (unless (>= (sodium-init) 0) (ext:quit 1))
   (let ((*buffers* nil) (*arrays* nil) (*strings* nil) (line nil) (response nil))
     (unwind-protect
