@@ -30,7 +30,39 @@ SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+)+(?:[-A-Za-z0-9.]*)$")
 # Deliberately small baseline: other libraries need explicit license coverage.
 GLIBC = re.compile(r"^(?:lib(?:c|m|pthread|dl|rt|resolv|util|anl)\.so\.[0-9]+|ld-linux[^/]*\.so\.[0-9]+)$")
-PLATFORMS = ("darwin-arm64", "linux-arm64", "linux-x86_64")
+WINDOWS_SYSTEM_DLLS = frozenset({
+    "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll", "cfgmgr32.dll",
+    "combase.dll", "crypt32.dll", "gdi32.dll", "iphlpapi.dll",
+    "kernel32.dll", "kernelbase.dll", "msvcrt.dll", "ntdll.dll",
+    "ole32.dll", "oleaut32.dll", "psapi.dll", "rpcrt4.dll",
+    "sechost.dll", "shell32.dll", "shlwapi.dll", "ucrtbase.dll",
+    "user32.dll", "userenv.dll", "winmm.dll", "ws2_32.dll",
+})
+WINDOWS_SYSTEM_PREFIXES = ("api-ms-win-", "ext-ms-win-")
+WINDOWS_MINGW_RUNTIME = re.compile(
+    r"^(?:libgcc_s_(?:seh|dw2|sjlj)-1|libwinpthread-1|libstdc\+\+-6|libatomic-1)\.dll$",
+    re.IGNORECASE,
+)
+PLATFORMS = ("darwin-arm64", "linux-arm64", "linux-x86_64", "windows-x86_64", "windows-arm64")
+
+
+def detect_host_os() -> str:
+    if sys.platform == "darwin":
+        return "darwin"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    if sys.platform in ("win32", "cygwin", "msys"):
+        return "windows"
+    return "unsupported"
+
+
+def binary_name(host_os: str) -> str:
+    return f"{NAME}.exe" if host_os == "windows" else NAME
+
+
+def windows_system(ref: str) -> bool:
+    base = Path(ref.replace("\\", "/")).name.lower()
+    return base in WINDOWS_SYSTEM_DLLS or base.startswith(WINDOWS_SYSTEM_PREFIXES)
 
 
 class PackagingError(RuntimeError):
@@ -68,6 +100,13 @@ def binary_platform(path: Path, host_os: str) -> str:
         if fields["Class"] == "ELF64" and fields["Data"] == "2's complement, little endian" and architecture:
             return "linux-" + architecture
         raise PackagingError(f"Unsupported ELF architecture in {path}: {fields}")
+    if host_os == "windows":
+        header = run("objdump", "-f", path)
+        if re.search(r"\b(?:pei?-x86-64|i386:x86-64)\b", header, re.IGNORECASE):
+            return "windows-x86_64"
+        if re.search(r"\b(?:pei?-aarch64|aarch64|arm64)\b", header, re.IGNORECASE):
+            return "windows-arm64"
+        raise PackagingError(f"Unsupported PE architecture in {path}: {header}")
     raise PackagingError(f"Unsupported packaging host: {host_os}")
 
 
@@ -78,12 +117,12 @@ def check_platform(path: Path, expected: str) -> None:
 
 
 def dependency_name(path: str) -> str:
-    base = Path(path).name
-    for pattern, name in ((r"libecl(?:\.|-)", "ecl"), (r"libgmp(?:\.|-)", "gmp"),
+    base = Path(path.replace("\\", "/")).name
+    for pattern, name in ((r"(?:lib)?ecl(?:\.|-)", "ecl"), (r"libgmp(?:\.|-)", "gmp"),
                           (r"lib(?:gc|cord|gccpp|gctba)(?:\.|-)", "bdw-gc"),
                           (r"libsodium(?:\.|-)", "libsodium"),
                           (r"libffi(?:\.|-)", "libffi")):
-        if re.match(pattern, base):
+        if re.match(pattern, base, re.IGNORECASE):
             return name
     raise PackagingError(f"Unknown dependency {path!r}; add reviewed license/source coverage before redistributing")
 
@@ -323,6 +362,103 @@ class LinuxBundler:
                     raise PackagingError(f"Missing bundled dependency {ref} in {path}")
 
 
+class WindowsBundler:
+    def __init__(self, binary: Path, root: Path):
+        self.binary, self.root = binary.resolve(), root
+        self.copied: dict[Path, Path] = {}
+        self.names: dict[str, Path] = {}
+        self.origins: list[Path] = []
+        self.platform = binary_platform(self.binary, "windows")
+        self.ldd_map: dict[str, Path] = {}
+        try:
+            for line in run("ldd", self.binary).splitlines():
+                match = re.match(r"\s*(\S+)\s+=>\s+(.+?)\s+\(0x[0-9a-fA-F]+\)\s*$", line)
+                if match:
+                    candidate = Path(match.group(2))
+                    if candidate.is_file():
+                        self.ldd_map[match.group(1).lower()] = candidate.resolve()
+        except PackagingError:
+            pass
+
+    def info(self, path: Path) -> list[str]:
+        text = run("objdump", "-p", path)
+        return re.findall(r"^\s*DLL Name:\s*(\S+)\s*$", text, re.MULTILINE)
+
+    def _find_in_dir(self, directory: Path, dll_name: str) -> Path | None:
+        direct = directory / dll_name
+        if direct.is_file():
+            return direct.resolve()
+        lower = dll_name.lower()
+        if directory.is_dir():
+            for entry in directory.iterdir():
+                if entry.name.lower() == lower and entry.is_file():
+                    return entry.resolve()
+        return None
+
+    def resolve(self, dll_name: str, owner: Path) -> Path:
+        found = self._find_in_dir(owner.parent, dll_name)
+        if found:
+            return found
+        mapped = self.ldd_map.get(dll_name.lower())
+        if mapped and mapped.is_file():
+            return mapped
+        search_dirs: list[Path] = []
+        mingw_prefix = os.environ.get("MINGW_PREFIX")
+        if mingw_prefix:
+            search_dirs.append(Path(mingw_prefix) / "bin")
+        for entry in os.environ.get("PATH", "").split(os.pathsep):
+            if entry:
+                search_dirs.append(Path(entry))
+        for directory in search_dirs:
+            found = self._find_in_dir(directory, dll_name)
+            if found:
+                try:
+                    if binary_platform(found, "windows") == self.platform:
+                        return found
+                except PackagingError:
+                    continue
+        raise PackagingError(f"Unresolved Windows DLL dependency {dll_name!r} in {owner}")
+
+    def visit(self, source: Path, dest: Path) -> None:
+        check_platform(source, self.platform)
+        self.copied[source] = dest
+        shutil.copyfile(source, dest)
+        dest.chmod(0o755)
+        for dll_name in self.info(source):
+            if windows_system(dll_name):
+                continue
+            is_mingw_rt = bool(WINDOWS_MINGW_RUNTIME.fullmatch(dll_name))
+            if not is_mingw_rt:
+                dependency_name(dll_name)
+            resolved = self.resolve(dll_name, source)
+            key = dll_name.lower()
+            previous = self.names.setdefault(key, resolved)
+            if previous != resolved:
+                raise PackagingError(f"Dependency basename collision: {dll_name}")
+            if resolved not in self.copied:
+                if not is_mingw_rt:
+                    self.origins.append(resolved)
+                self.visit(resolved, self.root / resolved.name)
+
+    def bundle(self) -> list[Path]:
+        self.visit(self.binary, self.root / binary_name("windows"))
+        self.audit()
+        return self.origins
+
+    def audit(self) -> None:
+        bundled = {p.name.lower(): p for p in self.root.iterdir()
+                   if p.is_file() and not p.is_symlink()}
+        for path in self.copied.values():
+            check_platform(path, self.platform)
+            for dll_name in self.info(path):
+                if windows_system(dll_name):
+                    continue
+                if not WINDOWS_MINGW_RUNTIME.fullmatch(dll_name):
+                    dependency_name(dll_name)
+                if dll_name.lower() not in bundled:
+                    raise PackagingError(f"Missing bundled Windows DLL {dll_name} in {path}")
+
+
 def assignments(values: list[str], known: dict) -> dict[str, str]:
     result = {}
     for value in values:
@@ -451,7 +587,7 @@ def create_archive(root: Path, destination: Path) -> None:
             raise PackagingError(f"Non-regular archive member: {path}")
     with tarfile.open(destination, "w:gz", format=tarfile.USTAR_FORMAT, dereference=True) as archive:
         for path in paths:
-            member = archive.gettarinfo(str(path), arcname=str(path.relative_to(root)))
+            member = archive.gettarinfo(str(path), arcname=path.relative_to(root).as_posix())
             member.uid = member.gid = 0
             member.uname = member.gname = ""
             member.mtime = 0
@@ -467,22 +603,26 @@ def create_archive(root: Path, destination: Path) -> None:
 
 def audit_directory(root: Path, platform: str | None = None) -> None:
     root = root.resolve()
-    if not (root / NAME).is_file():
+    host_os = detect_host_os()
+    exe = root / binary_name(host_os)
+    if not exe.is_file():
         raise PackagingError(f"Missing service in {root}")
     for path in root.rglob("*"):
         if path.is_symlink() or not (path.is_file() or path.is_dir()):
             raise PackagingError(f"Non-regular artifact member: {path}")
     if platform is not None:
-        host_os = "darwin" if sys.platform == "darwin" else "linux" if sys.platform.startswith("linux") else "unsupported"
         if platform not in PLATFORMS or not platform.startswith(host_os + "-"):
             raise PackagingError(f"Unsupported target/host combination: {platform} / {host_os}")
-        check_platform(root / NAME, platform)
-    klass = MacBundler if sys.platform == "darwin" else LinuxBundler
-    bundler = klass(root / NAME, root)
-    binaries = [root / NAME] + list((root / "lib").iterdir())
+        check_platform(exe, platform)
+    klass = {"darwin": MacBundler, "linux": LinuxBundler, "windows": WindowsBundler}[host_os]
+    bundler = klass(exe, root)
+    if host_os == "windows":
+        binaries = [exe] + [p for p in root.iterdir() if p.is_file() and p.suffix.lower() == ".dll"]
+    else:
+        binaries = [exe] + list((root / "lib").iterdir())
     bundler.copied = {p: p for p in binaries}
-    if sys.platform.startswith("linux"):
-        interpreter = run("patchelf", "--print-interpreter", root / NAME)
+    if host_os == "linux":
+        interpreter = run("patchelf", "--print-interpreter", exe)
         if not bundler.system(interpreter) or not Path(interpreter).is_file():
             raise PackagingError(f"Unsupported ELF interpreter: {interpreter}")
         check_platform(Path(interpreter), bundler.platform)
@@ -508,7 +648,7 @@ def main(argv: list[str] | None = None) -> int:
             raise PackagingError("--binary, --output and --version are required for packaging")
         if not SAFE.fullmatch(args.version) or args.version in {".", ".."}:
             raise PackagingError("Version must be a safe nonempty filename component")
-        host_os = "darwin" if sys.platform == "darwin" else "linux" if sys.platform.startswith("linux") else "unsupported"
+        host_os = detect_host_os()
         if not args.binary.is_file():
             raise PackagingError(f"Missing service binary: {args.binary}")
         actual_platform = binary_platform(args.binary, host_os)
@@ -529,8 +669,12 @@ def main(argv: list[str] | None = None) -> int:
             raise PackagingError(f"Refusing to overwrite existing artifact: {destination}")
         with tempfile.TemporaryDirectory(prefix="package-service-") as temp:
             root = Path(temp) / artifact_name
-            (root / "lib").mkdir(parents=True)
-            bundler = (MacBundler if host_os == "darwin" else LinuxBundler)(args.binary, root)
+            if host_os == "windows":
+                root.mkdir(parents=True)
+            else:
+                (root / "lib").mkdir(parents=True)
+            klass = {"darwin": MacBundler, "linux": LinuxBundler, "windows": WindowsBundler}[host_os]
+            bundler = klass(args.binary, root)
             origins = bundler.bundle()
             notices = licenses(root, origins, registry, roots, versions)
             (root / "DEPENDENCY-NOTICES.json").write_text(json.dumps(notices, indent=2) + "\n")

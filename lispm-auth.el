@@ -264,13 +264,23 @@ The logo is shown on a graphical display only."
   :type 'integer
   :group 'lispm-auth)
 
+(defun lispm-auth--sans-serif-family ()
+  "Return the preferred sans-serif font family for this operating system."
+  (pcase system-type
+    ('windows-nt "Segoe UI")
+    ('darwin "Helvetica Neue")
+    (_ "Sans")))
+
+(defconst lispm-auth--sans-family (lispm-auth--sans-serif-family)
+  "Preferred sans-serif font family for this operating system.")
+
 (defface lispm-auth-page-title
-  '((t :family "Helvetica Neue" :weight bold :height 3.0 :foreground "#1B1B1B"))
+  `((t :family ,lispm-auth--sans-family :weight bold :height 3.0 :foreground "#1B1B1B"))
   "Face of the password page's title."
   :group 'lispm-auth)
 
 (defface lispm-auth-page-tagline
-  '((t :family "Helvetica Neue" :slant italic :height 1.15
+  `((t :family ,lispm-auth--sans-family :slant italic :height 1.15
        :foreground "gray30"))
   "Face of the line under the password page's title."
   :group 'lispm-auth)
@@ -281,7 +291,7 @@ The logo is shown on a graphical display only."
   :group 'lispm-auth)
 
 (defface lispm-auth-page-label
-  '((t :family "Helvetica Neue" :height 1.1 :foreground "#303030"))
+  `((t :family ,lispm-auth--sans-family :height 1.1 :foreground "#303030"))
   "Face of the password page's prompt above its field."
   :group 'lispm-auth)
 
@@ -300,13 +310,13 @@ The logo is shown on a graphical display only."
   :group 'lispm-auth)
 
 (defface lispm-auth-page-hint
-  '((t :family "Helvetica Neue" :foreground "gray35" :slant italic
+  `((t :family ,lispm-auth--sans-family :foreground "gray35" :slant italic
        :height 1.0))
   "Face of the password page's line saying what its keys do."
   :group 'lispm-auth)
 
 (defface lispm-auth-page-footer
-  '((t :family "Helvetica Neue" :foreground "gray45" :height 0.95))
+  `((t :family ,lispm-auth--sans-family :foreground "gray45" :height 0.95))
   "Face of the password page's line of keys at its foot."
   :group 'lispm-auth)
 
@@ -416,7 +426,7 @@ does only when it was told to with
             (insert ";; `lispm' always does.  Change these in LispM's Control Panels.\n")
             (prin1 apps (current-buffer))
             (insert "\n"))
-          (set-file-modes temporary #o600)
+          (ignore-errors (set-file-modes temporary #o600))
           (rename-file temporary file t)
           (setq lispm-auth--apps apps
                 lispm-auth--apps-time
@@ -859,11 +869,12 @@ many times its height, in one line."
                               "<rect x=\"0.5\" y=\"0.5\" width=\"%d\" height=\"%d\""
                               " rx=\"7\" fill=\"#FFFFFF\" stroke=\"#8A8A8A\"/>"
                               "<text x=\"20\" y=\"%d\""
-                              " font-family=\"Helvetica Neue, Helvetica, Arial\""
+                              " font-family=\"%s, Helvetica, Arial, sans-serif\""
                               " font-size=\"20\" letter-spacing=\"%d\""
                               " fill=\"%s\" font-style=\"%s\">%s</text></svg>")
                       width height (- width 1) (- height 1)
                       (+ (/ height 2) 7)
+                      (lispm-auth--sans-serif-family)
                       (if empty 0 3)
                       (if empty "#8A8A8A" "#111111")
                       (if empty "italic" "normal")
@@ -1277,7 +1288,8 @@ is larger than the frame's own still centre on the screen's middle."
       (lispm-ui-svg-content svg text x y height color (or face 'default))
     (svg-text svg (substring-no-properties text)
               :x x :y (+ y (- height 4))
-              :font-family "Helvetica Neue, Helvetica, Arial"
+              :font-family (concat (lispm-auth--sans-serif-family)
+                                   ", Helvetica, Arial, sans-serif")
               :font-size (max 11 (- height 4))
               :fill color)))
 
@@ -2022,15 +2034,25 @@ This is separate from the encrypted store.  Loading LispM Auth never downloads."
   (expand-file-name (concat lispm-auth-service-version "/" platform "/")
                     lispm-auth-service-directory))
 
+(defun lispm-auth--service-binary-name ()
+  "Return the standalone crypto service executable filename for this OS."
+  (if (eq system-type 'windows-nt)
+      "lispm-auth-service.exe"
+    "lispm-auth-service"))
+
 (defun lispm-auth--service-platform ()
   "Return the supported artifact platform name, or nil."
-  (let ((os (pcase system-type ('darwin "darwin") ('gnu/linux "linux")))
+  (let ((os (pcase system-type
+              ('darwin "darwin")
+              ('gnu/linux "linux")
+              ('windows-nt "windows")))
         (arch (cond ((string-match-p "\\`\\(?:aarch64\\|arm64\\)" system-configuration)
                      "arm64")
                     ((string-match-p "\\`x86_64" system-configuration)
                      "x86_64"))))
     (let ((platform (and os arch (concat os "-" arch))))
-      (and (member platform '("darwin-arm64" "linux-arm64" "linux-x86_64"))
+      (and (member platform '("darwin-arm64" "linux-arm64" "linux-x86_64"
+                              "windows-x86_64" "windows-arm64"))
            platform))))
 
 (defun lispm-auth--require-service-platform ()
@@ -2040,20 +2062,25 @@ This is separate from the encrypted store.  Loading LispM Auth never downloads."
               (list (if (and (eq system-type 'darwin)
                              (string-match-p "\\`x86_64" system-configuration))
                         "Intel macOS is no longer supported; use native ARM64 Emacs on Apple Silicon"
-                      "Unsupported platform; supported platforms are macOS ARM64, Linux x86_64 and Linux ARM64")))))
+                      "Unsupported platform; supported platforms are macOS ARM64, Linux x86_64, Linux ARM64, Windows x86_64 and Windows ARM64")))))
 
 (defun lispm-auth--service-program ()
   "Resolve the standalone service executable, or signal unavailability."
-  (let* ((platform (lispm-auth--require-service-platform))
-         (packaged (and platform
-                        (expand-file-name
-                         (concat "prebuilt/" platform "/lispm-auth-service")
-                         lispm-auth--package-directory)))
-         (program (or lispm-auth-service-program
-                      (and packaged (file-exists-p packaged) packaged)
-                      (and platform
-                           (expand-file-name "lispm-auth-service"
-                                             (lispm-auth--installed-service-directory platform))))))
+  (when (and (eq system-type 'darwin)
+             (string-match-p "\\`x86_64" system-configuration))
+    (lispm-auth--require-service-platform))
+  (let* ((binary (lispm-auth--service-binary-name))
+         (program
+          (or lispm-auth-service-program
+              (let* ((platform (lispm-auth--require-service-platform))
+                     (packaged (expand-file-name
+                                (concat "prebuilt/" platform "/" binary)
+                                lispm-auth--package-directory)))
+                (if (file-exists-p packaged)
+                    packaged
+                  (expand-file-name
+                   binary
+                   (lispm-auth--installed-service-directory platform)))))))
     (unless (and (stringp program)
                  (file-name-absolute-p program)
                  (not (file-remote-p program))
@@ -2131,7 +2158,11 @@ No external archiver, symlinks, hardlinks, devices or archive extensions."
                 (make-directory (file-name-directory file) t)
                 (let ((coding-system-for-write 'no-conversion))
                   (write-region start (+ start size) file nil 'silent))
-                (set-file-modes file (if (equal name "lispm-auth-service") #o700 #o600)))
+                (ignore-errors
+                  (set-file-modes file
+                                  (if (equal name (lispm-auth--service-binary-name))
+                                      #o700
+                                    #o600))))
               (setq position (+ start (* 512 (/ (+ size 511) 512)))))))))))
 
 (defun lispm-auth--download-service (url file)
@@ -2181,7 +2212,8 @@ An existing installation is never overwritten."
                                 (secure-hash 'sha256 (current-buffer))))
               (signal 'lispm-auth-error '("Service archive SHA256 mismatch")))
             (lispm-auth--extract-service temporary staging)
-            (let* ((lispm-auth-service-program (expand-file-name "lispm-auth-service" staging))
+            (let* ((lispm-auth-service-program
+                    (expand-file-name (lispm-auth--service-binary-name) staging))
                    (probe (lispm-auth--service "random")))
               (unless (string-match-p "\\`[0-9a-f]\\{64\\}\\'" probe)
                 (signal 'lispm-auth-error '("Installed service failed its probe"))))
@@ -2241,6 +2273,10 @@ Return its hexadecimal result.  Never retain or display its stderr."
                              (= (process-exit-status process) 0))
                   (setq lispm-auth--service-verified nil)
                   (signal 'lispm-auth-unavailable '("Crypto service failed")))
+                (when (string-search "\r\n" output)
+                  (let ((normalized (string-replace "\r\n" "\n" output)))
+                    (ignore-errors (clear-string output))
+                    (setq output normalized)))
                 (cond ((equal output "error\tauth\n")
                        (signal 'lispm-auth-service-auth-error nil))
                       ((member output '("error\tinvalid\n" "error\tinternal\n"))
@@ -2294,7 +2330,7 @@ A failure leaves FILE as it was."
             (insert ciphertext)
             (let ((coding-system-for-write 'no-conversion))
               (write-region (point-min) (point-max) temporary nil 'silent)))
-          (set-file-modes temporary #o600)
+          (ignore-errors (set-file-modes temporary #o600))
           (rename-file temporary file t)
           file)
       (when (file-exists-p temporary)

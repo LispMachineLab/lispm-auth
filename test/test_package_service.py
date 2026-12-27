@@ -32,6 +32,10 @@ class PackagingTests(unittest.TestCase):
                 self.assertEqual(pkg.binary_platform(Path("service"), "linux"), "linux-" + architecture)
         with patch.object(pkg, "run", return_value="arm64"):
             self.assertEqual(pkg.binary_platform(Path("service"), "darwin"), "darwin-arm64")
+        for header, expected in (("service.exe:     file format pei-x86-64\narchitecture: i386:x86-64\n", "windows-x86_64"),
+                                 ("service.exe:     file format pei-aarch64\narchitecture: aarch64\n", "windows-arm64")):
+            with self.subTest(header=header), patch.object(pkg, "run", return_value=header):
+                self.assertEqual(pkg.binary_platform(Path("service.exe"), "windows"), expected)
 
     def test_binary_platform_rejects_unsupported_or_ambiguous_headers(self):
         for header in ("", "ELF Header:\n  Machine: AArch64\n", self.elf_header("RISC-V"),
@@ -150,13 +154,56 @@ class PackagingTests(unittest.TestCase):
                         bundler.audit()
 
     def test_dependency_allowlist(self):
-        for library, expected in (("libecl.26.5.dylib", "ecl"), ("libgmp.so.10", "gmp"),
+        for library, expected in (("libecl.26.5.dylib", "ecl"), ("ecl.dll", "ecl"), ("libgmp.so.10", "gmp"),
                                   ("libgc.1.dylib", "bdw-gc"), ("libsodium.so.23", "libsodium"),
                                   ("libffi.so.8", "libffi")):
             self.assertEqual(pkg.dependency_name(library), expected)
         for library in ("libssl.so.3", "libgmpxx.so.4", "libgc_unknown.dylib", "libunknown.dylib"):
             with self.assertRaises(pkg.PackagingError):
                 pkg.dependency_name(library)
+
+    def test_windows_system_allowlist_and_bundler(self):
+        for dll in ("KERNEL32.dll", "ucrtbase.dll", "msvcrt.dll", "ntdll.dll",
+                    "WS2_32.dll", "advapi32.dll", "bcrypt.dll", "user32.dll",
+                    "shell32.dll", "api-ms-win-crt-runtime-l1-1-0.dll"):
+            self.assertTrue(pkg.windows_system(dll))
+        for dll in ("ecl.dll", "libgmp-10.dll", "libgc-1.dll", "libwinpthread-1.dll"):
+            self.assertFalse(pkg.windows_system(dll))
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src = base / "src"
+            root = base / "root"
+            src.mkdir()
+            root.mkdir()
+            exe = src / "lispm-auth-service.exe"
+            ecl = src / "ecl.dll"
+            winpthread = src / "libwinpthread-1.dll"
+            for p in (exe, ecl, winpthread):
+                p.write_bytes(b"MZ")
+            pe_header = "file format pei-x86-64\narchitecture: i386:x86-64\n"
+            imports = {
+                str(exe.resolve()): "DLL Name: KERNEL32.dll\nDLL Name: ecl.dll\n",
+                str(ecl.resolve()): "DLL Name: ucrtbase.dll\nDLL Name: libwinpthread-1.dll\n",
+                str(winpthread.resolve()): "DLL Name: KERNEL32.dll\n",
+                str((root / "lispm-auth-service.exe").resolve()): "DLL Name: KERNEL32.dll\nDLL Name: ecl.dll\n",
+                str((root / "ecl.dll").resolve()): "DLL Name: ucrtbase.dll\nDLL Name: libwinpthread-1.dll\n",
+                str((root / "libwinpthread-1.dll").resolve()): "DLL Name: KERNEL32.dll\n",
+            }
+            def fake_run(*args):
+                if args[:2] == ("objdump", "-f"):
+                    return pe_header
+                if args[:2] == ("objdump", "-p"):
+                    return imports[str(Path(args[2]).resolve())]
+                if args[0] == "ldd":
+                    return ""
+                raise AssertionError(f"unexpected command: {args}")
+            with patch.object(pkg, "run", side_effect=fake_run):
+                bundler = pkg.WindowsBundler(exe, root)
+                origins = bundler.bundle()
+            self.assertEqual(origins, [ecl.resolve()])
+            self.assertTrue((root / "lispm-auth-service.exe").is_file())
+            self.assertTrue((root / "ecl.dll").is_file())
+            self.assertTrue((root / "libwinpthread-1.dll").is_file())
 
     def test_mac_system_allowlist(self):
         self.assertTrue(pkg.mac_system("/usr/lib/libSystem.B.dylib"))
