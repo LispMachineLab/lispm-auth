@@ -114,6 +114,8 @@ jobs:
           if-no-files-found: error
 
   build-windows:
+    # MSYS2 does not package ECL; keep manual until Windows ECL build-from-source is wired.
+    if: github.event_name == 'workflow_dispatch'
     needs: prepare
     runs-on: windows-latest
     env:

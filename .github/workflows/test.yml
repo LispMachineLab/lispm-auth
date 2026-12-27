@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: [main, 'feat/**']
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -11,35 +11,26 @@ permissions:
 
 jobs:
   windows-emacs:
+    name: Windows Emacs 30.1
     runs-on: windows-latest
-    defaults:
-      run:
-        shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
-      - uses: msys2/setup-msys2@v2
+      - uses: jcs090218/setup-emacs-windows@master
         with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-emacs
-            mingw-w64-ucrt-x86_64-ecl
-            mingw-w64-ucrt-x86_64-libsodium
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-binutils
-            mingw-w64-ucrt-x86_64-python
-            make
-      - name: Build Windows crypto service
+          version: '30.1'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Byte-compile
+        shell: pwsh
         run: |
-          SODIUM_PREFIX="$(cygpath -m "$MINGW_PREFIX")" ecl --norc --load common-lisp/build.lisp
-      - name: Run crypto, byte-compile, ERT and packaging tests
+          emacs -Q --batch -L . --eval "(setq byte-compile-error-on-warn t)" -f batch-byte-compile lispm-auth.el
+          Remove-Item -Force -ErrorAction SilentlyContinue *.elc
+      - name: ERT Windows tests
+        shell: pwsh
         run: |
-          SERVICE_PATH="$(cygpath -m "$PWD/build/lispm-auth-service.exe")"
-          LISPM_AUTH_SERVICE="$SERVICE_PATH" python3 common-lisp/test.py
-          emacs -Q --batch -L . --eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile lispm-auth.el
-          rm -f *.elc
-          LISPM_AUTH_SERVICE="$SERVICE_PATH" emacs -Q --batch -L . \
-            --eval '(setq native-comp-enable-subr-trampolines nil)' \
-            -l test/lispm-auth-test.el -l test/lispm-auth-install-test.el \
-            -f ert-run-tests-batch-and-exit
-          python3 -m unittest discover -s test -p 'test_*.py'
+          emacs -Q --batch -L . -l test/lispm-auth-test.el --eval "(ert-run-tests-batch-and-exit \"windows\")"
+      - name: Python packaging tests
+        shell: pwsh
+        run: |
+          python -m unittest discover -s test -p "test_*.py"
