@@ -29,7 +29,7 @@ jobs:
       - name: ERT Windows tests
         shell: pwsh
         run: |
-          emacs -Q --batch -L . -l test/lispm-auth-test.el --eval "(ert-run-tests-batch-and-exit \"windows\")"
+          emacs -Q --batch -L . -l test/lispm-auth-test.el --eval '(ert-run-tests-batch-and-exit "windows")'
       - name: Python packaging tests
         shell: pwsh
         run: |
