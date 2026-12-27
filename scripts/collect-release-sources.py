@@ -156,7 +156,7 @@ def collect(notices, runtime, output, platform):
                                 "source_version": version})
             else:
                 raise ValueError("Unsupported source vendor")
-        files = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+        files = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
                  for p in sorted(root.rglob("*")) if p.is_file()}
         (root / "SOURCE-PROVENANCE.json").write_text(json.dumps({"platform": platform, "packages": records,
                                                                 "files": files}, indent=2) + "\n")
@@ -165,7 +165,7 @@ def collect(notices, runtime, output, platform):
         with tarfile.open(output, "w:gz", format=tarfile.USTAR_FORMAT) as tf:
             for path in sorted(root.rglob("*")):
                 if path.is_file():
-                    tf.add(path, arcname="dependency-sources/" + str(path.relative_to(root)), recursive=False)
+                    tf.add(path, arcname="dependency-sources/" + path.relative_to(root).as_posix(), recursive=False)
 
 
 def main():
