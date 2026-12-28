@@ -2646,18 +2646,19 @@ Starting a solo application uses `lispm-auth-unlock-window', while starting
             (kill-buffer (plist-get page :buffer))))))))
 
 (ert-deftest lispm-auth-test-page-hide-restores-caller-frame ()
-  "Switching to a visible host screen frame restores the caller frame on hide."
+  "Switching to a visible host screen frame restores caller frame and temp buffer on hide."
   (let* ((caller (selected-frame))
          (selected-frames nil)
          (screen 'visible-host-screen)
          (page (list :stage 'single :operation 'unlock :prompt "LispM password: "
-                     :buffer nil :frame nil :caller-frame nil
-                     :fringe-background nil :frame-parameters nil
-                     :window-configuration nil)))
+                     :buffer nil :frame nil :caller-frame nil :caller-buffer nil
+                     :hidden-descendants nil :fringe-background nil
+                     :frame-parameters nil :window-configuration nil)))
     (cl-letf (((symbol-function 'framep)
                (lambda (f) (or (eq f caller) (eq f screen))))
               ((symbol-function 'frame-live-p)
                (lambda (f) (or (eq f caller) (eq f screen))))
+              ((symbol-function 'frame-parent) (lambda (_f) nil))
               ((symbol-function 'frame-visible-p)
                (lambda (f) (if (eq f screen) t nil)))
               ((symbol-function 'frame-parameter) (lambda (_f _p) 0))
@@ -2671,16 +2672,72 @@ Starting a solo application uses `lispm-auth-unlock-window', while starting
       (let ((noninteractive nil)
             (lispm-auth-page-windowed nil)
             (lispm-auth-screen-frame-function (lambda () screen)))
+        (with-temp-buffer
+          (let ((temp-buf (current-buffer)))
+            (unwind-protect
+                (progn
+                  (lispm-auth--page-show page)
+                  (should (eq (plist-get page :frame) screen))
+                  (should (eq (plist-get page :caller-frame) caller))
+                  (should (eq (plist-get page :caller-buffer) temp-buf))
+                  (should (eq (car selected-frames) screen))
+                  (set-buffer (get-buffer-create "*scratch*"))
+                  (cl-letf (((symbol-function 'selected-frame) (lambda () screen)))
+                    (lispm-auth--page-hide page))
+                  (should (eq (car selected-frames) caller))
+                  (should (eq (current-buffer) temp-buf))
+                  (should-not (plist-get page :caller-frame))
+                  (should-not (plist-get page :caller-buffer)))
+              (when (buffer-live-p (plist-get page :buffer))
+                (kill-buffer (plist-get page :buffer))))))))))
+
+(ert-deftest lispm-auth-test-page-show-ancestor-visibility-and-descendants ()
+  "Child frame under hidden parent is not effectively visible; descendants hide on reveal."
+  (let* ((root 'root-hidden)
+         (child 'child-under-hidden)
+         (descendant 'descendant-child)
+         (visibility-log nil)
+         (page (list :stage 'single :operation 'unlock :prompt "LispM password: "
+                     :buffer nil :frame nil :caller-frame nil :caller-buffer nil
+                     :hidden-descendants nil :fringe-background nil
+                     :frame-parameters nil :window-configuration nil)))
+    (cl-letf (((symbol-function 'framep)
+               (lambda (f) (memq f (list root child descendant))))
+              ((symbol-function 'frame-live-p)
+               (lambda (f) (memq f (list root child descendant))))
+              ((symbol-function 'frame-parent)
+               (lambda (f)
+                 (cond ((eq f child) root)
+                       ((eq f descendant) root)
+                       (t nil))))
+              ((symbol-function 'frame-visible-p)
+               (lambda (f) (if (eq f root) nil t)))
+              ((symbol-function 'frame-list)
+               (lambda () (list root descendant)))
+              ((symbol-function 'selected-frame) (lambda () root))
+              ((symbol-function 'frame-parameter) (lambda (_f _p) 0))
+              ((symbol-function 'set-frame-parameter) #'ignore)
+              ((symbol-function 'face-attribute) (lambda (&rest _) 'unspecified))
+              ((symbol-function 'set-face-attribute) #'ignore)
+              ((symbol-function 'make-frame-visible) #'ignore)
+              ((symbol-function 'lispm-auth--safe-frame-visibility)
+               (lambda (f vis) (push (cons f vis) visibility-log)))
+              ((symbol-function 'lispm-auth--page-fill-frame) #'ignore)
+              ((symbol-function 'lispm-auth--page-redraw) #'ignore))
+      ;; Child under hidden root is NOT effectively visible.
+      (should-not (lispm-auth--frame-effectively-visible-p child))
+      ;; Revealing hidden root hides its visible descendant and restores it on hide.
+      (let ((noninteractive nil)
+            (lispm-auth-page-windowed nil)
+            (lispm-auth-screen-frame-function nil))
         (unwind-protect
             (progn
               (lispm-auth--page-show page)
-              (should (eq (plist-get page :frame) screen))
-              (should (eq (plist-get page :caller-frame) caller))
-              (should (eq (car selected-frames) screen))
-              (cl-letf (((symbol-function 'selected-frame) (lambda () screen)))
-                (lispm-auth--page-hide page))
-              (should (eq (car selected-frames) caller))
-              (should-not (plist-get page :caller-frame)))
+              (should (equal (plist-get page :hidden-descendants) (list descendant)))
+              (should (equal (car visibility-log) (cons descendant nil)))
+              (lispm-auth--page-hide page)
+              (should (equal (car visibility-log) (cons descendant t)))
+              (should-not (plist-get page :hidden-descendants)))
           (when (buffer-live-p (plist-get page :buffer))
             (kill-buffer (plist-get page :buffer))))))))
 

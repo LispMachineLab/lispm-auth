@@ -19,12 +19,11 @@ CLIENT_MODULES = (
     "lispm-auth-window.el",
     "lispm-auth-ui.el",
 )
-INTERNAL_REQUIRE_RE = re.compile(
-    r"^\(require 'lispm-auth-(?:service|core|window|ui)\)\n", re.M
-)
+ALL_REQUIRE_RE = re.compile(r"^\(require '[a-zA-Z0-9_-]+\)\n", re.M)
 INTERNAL_DECLARE_RE = re.compile(
     r'^\(declare-function\s+\S+\s+"lispm-auth-(?:service|core|window|ui)"[^\n]*\)\n', re.M
 )
+BUNDLE_REQUIRES = ("cl-lib", "seq", "subr-x", "svg", "url")
 
 
 def digest(path):
@@ -73,25 +72,37 @@ def stamp_service(text, version, pins):
 
 
 def _module_code_body(name, text):
-    """Return the `;;; Code:' body of an Emacs Lisp module, minus internal requires."""
+    """Return the `;;; Code:' body of an Emacs Lisp module, minus top-level requires."""
     code_match = re.search(r"^;;; Code:\n", text, re.M)
     end_match = re.search(rf"^;;; {re.escape(name)} ends here\s*$", text, re.M)
     if not code_match or not end_match or code_match.end() >= end_match.start():
         raise ValueError("Module code delimiters missing/ambiguous: " + name)
     body = text[code_match.end():end_match.start()]
-    body = INTERNAL_REQUIRE_RE.sub("", body)
+    body = ALL_REQUIRE_RE.sub("", body)
     body = INTERNAL_DECLARE_RE.sub("", body)
-    feature = name[:-3]
-    provide_pattern = rf"^\(provide '{re.escape(feature)}\)\s*$"
-    body, count = re.subn(
-        provide_pattern,
-        f"(unless (featurep '{feature})\n  (provide '{feature}))",
-        body,
-        flags=re.M,
-    )
-    if count != 1:
-        raise ValueError("Module provide form missing/ambiguous: " + name)
     return body.strip()
+
+
+def _collect_compile_decls(bodies):
+    """Build top-level `eval-when-compile' declarations for guarded module bodies."""
+    vars_found = []
+    fns_found = []
+    for body in bodies:
+        for _, sym in re.findall(r"^\((defvar|defcustom|defconst)\s+([a-zA-Z0-9_-]+)", body, re.M):
+            if sym not in vars_found:
+                vars_found.append(sym)
+        for sym in re.findall(r"^\((?:defun|define-derived-mode)\s+([a-zA-Z0-9_-]+)", body, re.M):
+            if sym not in fns_found:
+                fns_found.append(sym)
+        for sym in re.findall(r"^\(defalias\s+'([a-zA-Z0-9_-]+)", body, re.M):
+            if sym not in fns_found:
+                fns_found.append(sym)
+    lines = [f"(require '{lib})" for lib in BUNDLE_REQUIRES]
+    lines.append("(eval-when-compile")
+    lines.extend(f"  (defvar {sym})" for sym in vars_found)
+    lines.extend(f'  (declare-function {sym} "lispm-auth")' for sym in fns_found)
+    lines.append(")")
+    return "\n".join(lines)
 
 
 def stamp_client(text, version, pins, modules=None):
@@ -109,14 +120,24 @@ def stamp_client(text, version, pins, modules=None):
     end_match = re.search(r"^;;; lispm-auth\.el ends here\s*$", text, re.M)
     if not code_match or not end_match or code_match.end() >= end_match.start():
         raise ValueError("Client code delimiters missing/ambiguous: lispm-auth.el")
+    bodies = []
     sections = []
     for name in CLIENT_MODULES:
         if name not in modules:
             raise ValueError("Missing client module: " + name)
-        sections.append(f";;;; Embedded module: {name}\n\n" + _module_code_body(name, modules[name]))
+        feature = name[:-3]
+        body = _module_code_body(name, modules[name])
+        bodies.append(body)
+        sections.append(
+            f";;;; Embedded module: {name}\n\n"
+            f"(unless (featurep '{feature})\n"
+            + body
+            + "\n)"
+        )
     header = text[:code_match.end()]
     marker = "\n;; Generated self-contained LispM Auth client bundle.\n\n"
-    return header + marker + "\n\n".join(sections) + "\n\n(provide 'lispm-auth)\n;;; lispm-auth.el ends here\n"
+    decls = _collect_compile_decls(bodies)
+    return header + marker + decls + "\n\n" + "\n\n".join(sections) + "\n\n(provide 'lispm-auth)\n;;; lispm-auth.el ends here\n"
 
 
 def validate_sources(path, platform, dependencies):

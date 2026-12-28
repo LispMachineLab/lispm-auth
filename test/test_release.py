@@ -167,21 +167,25 @@ class ReleaseTests(unittest.TestCase):
             lines = proc.stdout.strip().splitlines()
             self.assertEqual(lines[0], "v1.2.3")
             self.assertEqual(dict(line.split("=", 1) for line in lines[1:]), expected_pins)
-        # 3. Mixed load order: requiring `lispm-auth-window' and customizing hooks before
-        # requiring `lispm-auth' must not re-evaluate already-loaded modules or re-run
-        # `with-eval-after-load' callbacks.
+        # 3. Mixed load order: requiring `lispm-auth-window' and customizing hooks or
+        # replacing functions before requiring `lispm-auth' must skip already-loaded
+        # embedded module bodies completely (including `defun' and `with-eval-after-load').
         mixed_expr = (
             "(let ((after-load-count 0)) "
             "  (with-eval-after-load 'lispm-auth-window "
             "    (setq after-load-count (1+ after-load-count))) "
             "  (require 'lispm-auth-window) "
-            "  (let ((sentinel (lambda () 'custom-window))) "
+            "  (let ((sentinel (lambda () 'custom-window)) "
+            "        (fn-override (lambda (&rest _) 'overridden-window))) "
             "    (setq lispm-auth-unlock-window-function sentinel "
             "          lispm-auth-unlock-fullscreen-function nil "
             "          lispm-auth-password-function #'read-passwd) "
+            "    (fset 'lispm-auth-unlock-window fn-override) "
             "    (require 'lispm-auth) "
             "    (unless (= after-load-count 1) "
             "      (error \"with-eval-after-load ran %d times\" after-load-count)) "
+            "    (unless (eq (symbol-function 'lispm-auth-unlock-window) fn-override) "
+            "      (error \"Overwrote lispm-auth-unlock-window definition\")) "
             "    (unless (eq lispm-auth-unlock-window-function sentinel) "
             "      (error \"Reinitialized lispm-auth-unlock-window-function\")) "
             "    (when lispm-auth-unlock-fullscreen-function "
