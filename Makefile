@@ -6,7 +6,7 @@ SERVICE ?= $(CURDIR)/build/lispm-auth-service
 VERSION ?= v0.2.0
 PLATFORM ?=
 LOAD_PATH = -L .
-FILES = lispm-auth.el
+FILES = lispm-auth-service.el lispm-auth-core.el lispm-auth-window.el lispm-auth-ui.el lispm-auth.el
 
 .PHONY: service test compile crypto-test package packaging-test
 
