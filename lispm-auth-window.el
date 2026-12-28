@@ -45,6 +45,7 @@
 (declare-function lispm-ui-title-layout "lispm-ui-window" (width title-width &optional controls margins))
 (declare-function lispm-ui-draw-title-part "lispm-ui-window" (palette width &rest args))
 (declare-function lispm-ui-text-width "lispm-ui-text" (string &optional face))
+(declare-function lispm-ui-alert-wrap "lispm-ui-alert" (text width &optional face))
 (declare-function lispm-ui-popup-set-size "lispm-ui-popup" (frame width height))
 (defvar lispm-ui-current-palette)
 (defvar lispm-ui-title-bar-height)
@@ -191,21 +192,46 @@
       (lispm-ui-text-width text face)
     (string-pixel-width (if face (propertize text 'face face) text))))
 
+(defun lispm-auth--window-wrap-token (token width face)
+  "Split an over-wide TOKEN into chunks fitting within WIDTH pixels in FACE."
+  (let ((chunks nil)
+        (cur ""))
+    (dolist (ch (string-to-list token))
+      (let ((next (concat cur (char-to-string ch))))
+        (if (or (string-empty-p cur)
+                (<= (lispm-auth--window-measure-text next face) width))
+            (setq cur next)
+          (push cur chunks)
+          (setq cur (char-to-string ch)))))
+    (unless (string-empty-p cur)
+      (push cur chunks))
+    (nreverse chunks)))
+
 (defun lispm-auth--window-wrap-text (text width &optional face)
-  "Wrap TEXT into lines fitting within WIDTH pixels using optional FACE."
-  (let ((words (split-string (or text "") "[ \t\n]+" t)))
-    (if (null words)
-        (list "")
-      (let ((lines nil)
-            (current (car words)))
-        (dolist (word (cdr words))
-          (let ((candidate (concat current " " word)))
-            (if (<= (lispm-auth--window-measure-text candidate face) width)
-                (setq current candidate)
-              (push current lines)
-              (setq current word))))
-        (push current lines)
-        (nreverse lines)))))
+  "Wrap TEXT into lines fitting within WIDTH pixels using optional FACE.
+Delegates to public `lispm-ui-alert-wrap' when available; otherwise wraps
+by words and breaks over-wide CJK or unbroken tokens by character."
+  (if (fboundp 'lispm-ui-alert-wrap)
+      (lispm-ui-alert-wrap text width face)
+    (let ((words (split-string (or text "") "[ \t\n]+" t)))
+      (if (null words)
+          (list "")
+        (let ((lines nil)
+              (current nil))
+          (dolist (word words)
+            (dolist (part (if (> (lispm-auth--window-measure-text word face) width)
+                              (lispm-auth--window-wrap-token word width face)
+                            (list word)))
+              (if (null current)
+                  (setq current part)
+                (let ((candidate (concat current " " part)))
+                  (if (<= (lispm-auth--window-measure-text candidate face) width)
+                      (setq current candidate)
+                    (push current lines)
+                    (setq current part))))))
+          (when current
+            (push current lines))
+          (nreverse lines))))))
 
 (defun lispm-auth--window-fit (string width)
   "Return STRING shortened with an ellipsis to fit WIDTH pixels."
@@ -321,7 +347,7 @@ When ACTIVE is non-nil, draw active bevel highlights."
                    (* unit 1.8) (* unit 5) :fill ink :stroke "none")))
 
 (defun lispm-auth--window-field (svg palette page x y width height)
-  "Draw PAGE's masked password field on SVG at X, Y, WIDTH by HEIGHT pixels."
+  "Draw PAGE's masked password field on SVG in PALETTE at X, Y (WIDTH by HEIGHT)."
   (svg-rectangle svg x y width height
                  :fill (or (plist-get palette :content) "#FFFFFF")
                  :stroke (or (plist-get palette :outline) "#000000")
@@ -630,7 +656,8 @@ PARENT is the parent frame or nil; SCREEN-W and SCREEN-H give centering bounds."
       (no-special-glyphs . t)
       (line-spacing . 0)
       (cursor-type . nil)
-      (desktop-dont-save . t))))
+      (desktop-dont-save . t)
+      ,@lispm-auth-dialog-frame-parameters)))
 
 (defun lispm-auth--call-in-window (function)
   "Call FUNCTION in a standalone 520x240 Window Unlock dialog frame."

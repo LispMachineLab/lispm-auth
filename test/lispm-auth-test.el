@@ -2445,15 +2445,25 @@ Starting a solo application uses `lispm-auth-unlock-window', while starting
   (let ((lispm-auth-dialog-frame-predicate (lambda (f) (eq f (selected-frame))))
         (lispm-auth-windowed-frame-predicate (lambda (f) (eq f (selected-frame)))))
     (should (lispm-auth--dialog-frame-p (selected-frame)))
-    (should (lispm-auth--windowed-frame-p (selected-frame)))))
+    (should (lispm-auth--windowed-frame-p (selected-frame))))
+  (let ((lispm-auth-dialog-frame-parameters '((host-dialog-marker . t))))
+    (let ((params (lispm-auth--window-dialog-parameters
+                   (selected-frame) (selected-frame) 520 240 1024 768)))
+      (should (eq (alist-get 'lispm-auth-dialog params) t))
+      (should (eq (alist-get 'host-dialog-marker params) t)))))
 
 (ert-deftest lispm-auth-test-window-wrap-text-without-lispm-ui ()
-  "Windowed dialog wraps text locally without `lispm-ui-alert--wrap'."
+  "Windowed dialog wraps ASCII and CJK text locally and delegates when public API exists."
   (cl-letf (((symbol-function 'lispm-ui-text-width)
-             (lambda (str &optional _face) (* 8 (length str)))))
+             (lambda (str &optional _face) (* 8 (string-width str)))))
     (should (equal (lispm-auth--window-wrap-text "one two three four" 64)
                    '("one two" "three" "four")))
-    (should (equal (lispm-auth--window-wrap-text "" 64) '("")))))
+    (should (equal (lispm-auth--window-wrap-text "请输入密码解锁密钥库" 64)
+                   '("请输入密" "码解锁密" "钥库")))
+    (should (equal (lispm-auth--window-wrap-text "" 64) '(""))))
+  (cl-letf (((symbol-function 'lispm-ui-alert-wrap)
+             (lambda (text _width _face) (list (concat "UI:" text)))))
+    (should (equal (lispm-auth--window-wrap-text "hello" 64) '("UI:hello")))))
 
 (provide 'lispm-auth-test)
 ;;; lispm-auth-test.el ends here

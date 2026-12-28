@@ -146,6 +146,11 @@ password page.")
 Called with FRAME.  `lispm-auth' also checks the `lispm-auth-dialog'
 frame parameter directly.")
 
+(defvar lispm-auth-dialog-frame-parameters nil
+  "Extra frame parameters merged into standalone Auth dialog frames.
+Hosts may bind this to an alist of `(PARAMETER . VALUE)' pairs (for
+example, to tag dialog frames with host-specific markers).")
+
 (defvar lispm-auth-windowed-frame-predicate nil
   "Optional predicate returning non-nil when FRAME requires a windowed dialog.
 Called with FRAME (for example, floating or hidden host frames).")
