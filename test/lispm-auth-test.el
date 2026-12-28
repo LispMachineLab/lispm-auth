@@ -2380,7 +2380,11 @@ Starting a solo application uses `lispm-auth-unlock-window', while starting
           (goto-char (point-min))
           (should (string-match-p "lexical-binding: t"
                                   (buffer-substring (point-min) (line-end-position))))
-          (should (< (count-lines (point-min) (point-max)) 1000))
+          (unless (and (equal file "lispm-auth.el")
+                       (save-excursion
+                         (goto-char (point-min))
+                         (search-forward ";; Generated self-contained LispM Auth client bundle." nil t)))
+            (should (< (count-lines (point-min) (point-max)) 1000)))
           (should-not (re-search-forward "lispm-desktop-\\|lispm-ui-alert--wrap" nil t)))))))
 
 (ert-deftest lispm-auth-test-public-api-contracts ()
@@ -2584,6 +2588,45 @@ Starting a solo application uses `lispm-auth-unlock-window', while starting
         (with-current-buffer buf
           (setq-local kill-buffer-hook nil))
         (kill-buffer buf)))))
+
+(ert-deftest lispm-auth-test-explicit-read-passwd-blocked-in-batch ()
+  "Explicit `read-passwd' never blocks on stdin in batch mode."
+  (lispm-auth-test--with-store
+    (let ((called nil)
+          (noninteractive t)
+          (lispm-auth-password-function #'read-passwd))
+      (cl-letf (((symbol-function 'read-passwd)
+                 (lambda (&rest _) (setq called t) "should-not-run")))
+        (should-not (lispm-auth-unlock))
+        (should-not (lispm-auth-start-apps '(desktop)))
+        (should-error (lispm-auth-change-password) :type 'user-error)
+        (should-not called)))))
+
+(ert-deftest lispm-auth-test-page-show-reveals-hidden-frame-in-fullscreen ()
+  "Full-screen `lispm-auth--page-show' reveals a hidden frame and records restore state."
+  (let* ((frame (selected-frame))
+         (visibility-set nil)
+         (page (list :stage 'single :operation 'unlock :prompt "LispM password: "
+                     :buffer nil :frame nil :frame-parameters nil
+                     :window-configuration nil)))
+    (cl-letf (((symbol-function 'frame-visible-p) (lambda (_f) nil))
+              ((symbol-function 'set-frame-parameter)
+               (lambda (f param val)
+                 (when (and (eq f frame) (eq param 'visibility))
+                   (setq visibility-set val))))
+              ((symbol-function 'lispm-auth--page-fill-frame) #'ignore)
+              ((symbol-function 'lispm-auth--page-redraw) #'ignore))
+      (let ((noninteractive nil)
+            (lispm-auth-page-windowed nil)
+            (lispm-auth-screen-frame-function nil))
+        (unwind-protect
+            (progn
+              (lispm-auth--page-show page)
+              (should (eq visibility-set t))
+              (should (equal (assq 'visibility (plist-get page :frame-parameters))
+                             '(visibility . nil))))
+          (when (buffer-live-p (plist-get page :buffer))
+            (kill-buffer (plist-get page :buffer))))))))
 
 (provide 'lispm-auth-test)
 ;;; lispm-auth-test.el ends here

@@ -83,7 +83,11 @@ class ReleaseTests(unittest.TestCase):
         text = client["lispm-auth-client-1.2.3/lispm-auth.el"].decode()
         service_text = client["lispm-auth-client-1.2.3/lispm-auth-service.el"].decode()
         self.assertIn(";; Version: 1.2.3", text)
-        self.assertNotRegex(text, r"^\(require 'lispm-auth-(?:service|core|window|ui)\)$")
+        self.assertIn(";; Generated self-contained LispM Auth client bundle.", text)
+        self.assertNotRegex(
+            text,
+            re.compile(r"^\(require 'lispm-auth-(?:service|core|window|ui)\)$", re.MULTILINE),
+        )
         for content in (text, service_text):
             self.assertIn('(defconst lispm-auth-service-version "v1.2.3"', content)
             for platform in assembly.PLATFORMS:
@@ -163,6 +167,27 @@ class ReleaseTests(unittest.TestCase):
             lines = proc.stdout.strip().splitlines()
             self.assertEqual(lines[0], "v1.2.3")
             self.assertEqual(dict(line.split("=", 1) for line in lines[1:]), expected_pins)
+        # 3. Mixed load order: requiring `lispm-auth-window' and customizing hooks before
+        # requiring `lispm-auth' must not re-evaluate already-loaded modules.
+        mixed_expr = (
+            "(progn "
+            "(require 'lispm-auth-window) "
+            "(let ((sentinel (lambda () 'custom-window))) "
+            "  (setq lispm-auth-unlock-window-function sentinel "
+            "        lispm-auth-unlock-fullscreen-function nil "
+            "        lispm-auth-password-function #'read-passwd) "
+            "  (require 'lispm-auth) "
+            "  (unless (eq lispm-auth-unlock-window-function sentinel) "
+            "    (error \"Reinitialized lispm-auth-unlock-window-function\")) "
+            "  (when lispm-auth-unlock-fullscreen-function "
+            "    (error \"Reinitialized nil lispm-auth-unlock-fullscreen-function\")) "
+            "  (unless (eq lispm-auth-password-function #'read-passwd) "
+            "    (error \"Clobbered explicit read-passwd\"))))"
+        )
+        subprocess.run(
+            [emacs, "-Q", "--batch", "-L", str(extracted), "--eval", mixed_expr],
+            capture_output=True, text=True, check=True, timeout=30,
+        )
 
     def test_official_platform_sets_and_workflow_agree(self):
         packaging = load("package-service")

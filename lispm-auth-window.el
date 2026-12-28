@@ -803,8 +803,11 @@ Return non-nil when the store is open, nil when the user gave no password."
               (lispm-auth--safe-frame-visibility child t)))
         (lispm-auth-unlock)))))
 
-(setq lispm-auth-unlock-window-function #'lispm-auth-unlock-window
-      lispm-auth-unlock-fullscreen-function #'lispm-auth-unlock-fullscreen)
+(unless (featurep 'lispm-auth-window)
+  (unless lispm-auth-unlock-window-function
+    (setq lispm-auth-unlock-window-function #'lispm-auth-unlock-window))
+  (unless lispm-auth-unlock-fullscreen-function
+    (setq lispm-auth-unlock-fullscreen-function #'lispm-auth-unlock-fullscreen)))
 
 (provide 'lispm-auth-window)
 ;;; lispm-auth-window.el ends here

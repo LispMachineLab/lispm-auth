@@ -105,7 +105,8 @@ def stamp_client(text, version, pins, modules=None):
             raise ValueError("Missing client module: " + name)
         sections.append(f";;;; Embedded module: {name}\n\n" + _module_code_body(name, modules[name]))
     header = text[:code_match.end()]
-    return header + "\n" + "\n\n".join(sections) + "\n\n(provide 'lispm-auth)\n;;; lispm-auth.el ends here\n"
+    marker = "\n;; Generated self-contained LispM Auth client bundle.\n\n"
+    return header + marker + "\n\n".join(sections) + "\n\n(provide 'lispm-auth)\n;;; lispm-auth.el ends here\n"
 
 
 def validate_sources(path, platform, dependencies):

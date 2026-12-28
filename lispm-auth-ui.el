@@ -587,16 +587,33 @@ chrome bars while open and restore them on close."
                    '((visibility . nil)))))
           (lispm-auth--page-fill-frame frame buffer))
          (t
-          (setf (plist-get page :frame) frame
-                (plist-get page :window-configuration)
-                (current-window-configuration)
-                (plist-get page :frame-parameters)
-                (mapcar (lambda (parameter)
-                          (cons parameter (frame-parameter frame parameter)))
-                        '(menu-bar-lines tool-bar-lines tab-bar-lines)))
-          (when (frame-live-p frame)
-            (dolist (parameter '(menu-bar-lines tool-bar-lines tab-bar-lines))
-              (set-frame-parameter frame parameter 0)))
+          (let ((screen (and (framep frame)
+                             (frame-live-p frame)
+                             (not (frame-visible-p frame))
+                             (lispm-auth--screen-frame))))
+            (when (and (framep screen)
+                       (frame-live-p screen)
+                       (frame-visible-p screen))
+              (select-frame screen)
+              (setq frame screen)))
+          (let ((was-hidden (and (framep frame)
+                                 (frame-live-p frame)
+                                 (not (frame-visible-p frame)))))
+            (setf (plist-get page :frame) frame
+                  (plist-get page :window-configuration)
+                  (current-window-configuration)
+                  (plist-get page :frame-parameters)
+                  (append
+                   (mapcar (lambda (parameter)
+                             (cons parameter (frame-parameter frame parameter)))
+                           '(menu-bar-lines tool-bar-lines tab-bar-lines))
+                   (when was-hidden
+                     '((visibility . nil)))))
+            (when (frame-live-p frame)
+              (when was-hidden
+                (set-frame-parameter frame 'visibility t))
+              (dolist (parameter '(menu-bar-lines tool-bar-lines tab-bar-lines))
+                (set-frame-parameter frame parameter 0))))
           (lispm-auth--page-fill-frame frame buffer t)))))
     (lispm-auth--page-redraw page)))
 
@@ -809,8 +826,9 @@ which cannot ask."
 
 (defalias 'lispm-auth-read-password #'lispm-auth--read-password)
 
-(when (eq lispm-auth-password-function #'lispm-auth--default-password-reader)
-  (setq lispm-auth-password-function #'lispm-auth--read-password))
+(unless (featurep 'lispm-auth-ui)
+  (when (eq lispm-auth-password-function #'lispm-auth--default-password-reader)
+    (setq lispm-auth-password-function #'lispm-auth--read-password)))
 
 (provide 'lispm-auth-ui)
 ;;; lispm-auth-ui.el ends here
