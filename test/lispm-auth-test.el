@@ -2012,15 +2012,15 @@ Starting a solo application uses `lispm-auth-unlock-window', while starting
                   ((symbol-function 'lispm-auth--touch) #'ignore))
           (should (lispm-auth-unlock-window))
           (should (lispm-auth-unlock-fullscreen))))
-      ;; In Focus Mode (`lispm-desktop-started-as-terminal-p' or `lispm-terminal-p'),
+      ;; In terminal/focus mode (`lispm-auth-terminal-mode-predicate'),
       ;; starting `lispm' uses fullscreen rather than a floating window.
       (setq modes nil)
       (let ((lispm-auth--unlocked nil)
             (lispm-auth--migrated t)
             (lispm-auth-apps '(desktop))
+            (lispm-auth-terminal-mode-predicate (lambda () t))
             (command-line-args '("emacs")))
-        (cl-letf (((symbol-function 'lispm-desktop-started-as-terminal-p) (lambda () t)))
-          (should (lispm-auth-start-app 'lispm))))
+        (should (lispm-auth-start-app 'lispm)))
       (should (equal (nreverse modes) '(fullscreen))))))
 
 (ert-deftest lispm-auth-test-builtin-window-draw-and-event ()
@@ -2332,36 +2332,128 @@ Starting a solo application uses `lispm-auth-unlock-window', while starting
                         (cons 'unrelated nil)))
          (hidden nil)
          (restored nil))
-    (cl-letf (((symbol-function 'lispm-auth--check-store-format) #'ignore)
-              ((symbol-function 'lispm-auth--lock-if-stale) #'ignore)
-              ((symbol-function 'lispm-auth-store-exists-p) (lambda () t))
-              ((symbol-function 'lispm-desktop-apps-screen) (lambda () screen))
-              ((symbol-function 'frame-list)
-               (lambda ()
-                 (list screen 'popup 'child 'strip 'hidden-child 'unrelated)))
-              ((symbol-function 'frame-live-p)
-               (lambda (f)
-                 (or (eq f screen)
-                     (memq f '(child strip popup hidden-child unrelated)))))
-              ((symbol-function 'frame-visible-p)
-               (lambda (f)
-                 (or (eq f screen)
-                     (memq f '(child strip popup unrelated)))))
-              ((symbol-function 'frame-parent)
-               (lambda (f) (alist-get f parents)))
-              ((symbol-function 'make-frame-invisible)
-               (lambda (f &optional _force) (push f hidden)))
-              ((symbol-function 'make-frame-visible)
-               (lambda (f) (push f restored)))
-              ((symbol-function 'lispm-auth--unlock-file)
-               (lambda ()
-                 ;; All 3 visible descendants are hidden innermost-first before unlock runs.
-                 (should (equal (reverse hidden) '(popup strip child)))
-                 (should-not restored)
-                 t)))
-      (should (lispm-auth-unlock-fullscreen))
-      ;; Restored outermost-first so parent frames map before nested child frames.
-      (should (equal (reverse restored) '(child strip popup))))))
+    (let ((lispm-auth-screen-frame-function (lambda () screen)))
+      (cl-letf (((symbol-function 'lispm-auth--check-store-format) #'ignore)
+                ((symbol-function 'lispm-auth--lock-if-stale) #'ignore)
+                ((symbol-function 'lispm-auth-store-exists-p) (lambda () t))
+                ((symbol-function 'frame-list)
+                 (lambda ()
+                   (list screen 'popup 'child 'strip 'hidden-child 'unrelated)))
+                ((symbol-function 'frame-live-p)
+                 (lambda (f)
+                   (or (eq f screen)
+                       (memq f '(child strip popup hidden-child unrelated)))))
+                ((symbol-function 'frame-visible-p)
+                 (lambda (f)
+                   (or (eq f screen)
+                       (memq f '(child strip popup unrelated)))))
+                ((symbol-function 'frame-parent)
+                 (lambda (f) (alist-get f parents)))
+                ((symbol-function 'make-frame-invisible)
+                 (lambda (f &optional _force) (push f hidden)))
+                ((symbol-function 'make-frame-visible)
+                 (lambda (f) (push f restored)))
+                ((symbol-function 'lispm-auth--unlock-file)
+                 (lambda ()
+                   ;; All 3 visible descendants are hidden innermost-first before unlock runs.
+                   (should (equal (reverse hidden) '(popup strip child)))
+                   (should-not restored)
+                   t)))
+        (should (lispm-auth-unlock-fullscreen))
+        ;; Restored outermost-first so parent frames map before nested child frames.
+        (should (equal (reverse restored) '(child strip popup)))))))
+
+;;;; Module split, decoupling & public hook contract tests
+
+(ert-deftest lispm-auth-test-modules-loaded-and-under-1000-lines ()
+  "All split modules are provided and each source file stays under 1000 lines."
+  (dolist (feat '(lispm-auth-service lispm-auth-core lispm-auth-window
+                  lispm-auth-ui lispm-auth))
+    (should (featurep feat)))
+  (let ((dir lispm-auth--package-directory))
+    (dolist (file '("lispm-auth-service.el" "lispm-auth-core.el"
+                    "lispm-auth-window.el" "lispm-auth-ui.el" "lispm-auth.el"))
+      (let ((path (expand-file-name file dir)))
+        (should (file-readable-p path))
+        (with-temp-buffer
+          (insert-file-contents path)
+          (goto-char (point-min))
+          (should (string-match-p "lexical-binding: t"
+                                  (buffer-substring (point-min) (line-end-position))))
+          (should (< (count-lines (point-min) (point-max)) 1000))
+          (should-not (re-search-forward "lispm-desktop-\\|lispm-ui-alert--wrap" nil t)))))))
+
+(ert-deftest lispm-auth-test-public-api-contracts ()
+  "Public API symbols are exported and functional without using internal names."
+  (dolist (fn '(lispm-auth-service-program
+                lispm-auth-service-platform
+                lispm-auth-service-binary-name
+                lispm-auth-secret-available-p
+                lispm-auth-secret-get
+                lispm-auth-secret-exists-p
+                lispm-auth-secret-set
+                lispm-auth-secret-delete
+                lispm-auth-started-hidden-p
+                lispm-auth-translate
+                lispm-auth-dialog-minibuffer-window
+                lispm-auth-page-logo-file
+                lispm-auth-page-windowed-p
+                lispm-auth-page-redraw
+                lispm-auth-page-show
+                lispm-auth-page-hide
+                lispm-auth-page-read
+                lispm-auth-read-password))
+    (should (fboundp fn)))
+  (lispm-auth-test--with-service
+    (lispm-auth-test--with-store
+      (should (lispm-auth-secret-available-p))
+      (should (equal (lispm-auth-service-program) lispm-auth-service-program))
+      (setq lispm-auth-test--answers '("hunter2"))
+      (should (lispm-auth-secret-set "pub-key" "sk-public"))
+      (should (lispm-auth-secret-exists-p "pub-key"))
+      (should (equal (lispm-auth-secret-get "pub-key" t) "sk-public"))
+      (should (lispm-auth-secret-delete "pub-key"))
+      (should-not (lispm-auth-secret-exists-p "pub-key")))))
+
+(ert-deftest lispm-auth-test-host-integration-hooks ()
+  "Host integration hooks replace hardcoded desktop dependencies."
+  (let ((lispm-auth-hidden-predicate (lambda () t))
+        (command-line-args '("emacs")))
+    (should (lispm-auth-started-hidden-p)))
+  (let ((lispm-auth-hidden-predicate (lambda () nil))
+        (command-line-args '("emacs" "--lispm-hidden")))
+    (should-not (lispm-auth-started-hidden-p)))
+  (let ((lispm-auth-translate-function (lambda (fmt &rest args)
+                                         (concat "LOC:" (apply #'format fmt args)))))
+    (should (equal (lispm-auth-translate "Try %d" 2) "LOC:Try 2")))
+  (let* ((sentinel-win 'fake-mini-win)
+         (seen-screen nil)
+         (lispm-auth-minibuffer-frame-function
+          (lambda (scr) (setq seen-screen scr) sentinel-win)))
+    (should (eq (lispm-auth-dialog-minibuffer-window 'my-screen) sentinel-win))
+    (should (eq seen-screen 'my-screen)))
+  (let* ((synced nil)
+         (lispm-auth-window-sync-functions
+          (list (lambda (w) (push w synced))))
+         (buf (get-buffer-create " *LispM Auth Sync Test*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (lispm-auth--hide-page-cursor (list :buffer buf))
+          (should (equal synced (list (selected-window)))))
+      (when (buffer-live-p buf) (kill-buffer buf))))
+  (let ((lispm-auth-dialog-frame-predicate (lambda (f) (eq f (selected-frame))))
+        (lispm-auth-windowed-frame-predicate (lambda (f) (eq f (selected-frame)))))
+    (should (lispm-auth--dialog-frame-p (selected-frame)))
+    (should (lispm-auth--windowed-frame-p (selected-frame)))))
+
+(ert-deftest lispm-auth-test-window-wrap-text-without-lispm-ui ()
+  "Windowed dialog wraps text locally without `lispm-ui-alert--wrap'."
+  (cl-letf (((symbol-function 'lispm-ui-text-width)
+             (lambda (str &optional _face) (* 8 (length str)))))
+    (should (equal (lispm-auth--window-wrap-text "one two three four" 64)
+                   '("one two" "three" "four")))
+    (should (equal (lispm-auth--window-wrap-text "" 64) '("")))))
 
 (provide 'lispm-auth-test)
 ;;; lispm-auth-test.el ends here

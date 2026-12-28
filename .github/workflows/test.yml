@@ -24,7 +24,7 @@ jobs:
       - name: Byte-compile
         shell: pwsh
         run: |
-          emacs -Q --batch -L . --eval "(setq byte-compile-error-on-warn t)" -f batch-byte-compile lispm-auth.el
+          emacs -Q --batch -L . --eval "(setq byte-compile-error-on-warn t)" -f batch-byte-compile lispm-auth-service.el lispm-auth-core.el lispm-auth-window.el lispm-auth-ui.el lispm-auth.el
           Remove-Item -Force -ErrorAction SilentlyContinue *.elc
       - name: ERT Windows tests
         shell: pwsh
