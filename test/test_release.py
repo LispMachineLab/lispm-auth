@@ -168,21 +168,26 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(lines[0], "v1.2.3")
             self.assertEqual(dict(line.split("=", 1) for line in lines[1:]), expected_pins)
         # 3. Mixed load order: requiring `lispm-auth-window' and customizing hooks before
-        # requiring `lispm-auth' must not re-evaluate already-loaded modules.
+        # requiring `lispm-auth' must not re-evaluate already-loaded modules or re-run
+        # `with-eval-after-load' callbacks.
         mixed_expr = (
-            "(progn "
-            "(require 'lispm-auth-window) "
-            "(let ((sentinel (lambda () 'custom-window))) "
-            "  (setq lispm-auth-unlock-window-function sentinel "
-            "        lispm-auth-unlock-fullscreen-function nil "
-            "        lispm-auth-password-function #'read-passwd) "
-            "  (require 'lispm-auth) "
-            "  (unless (eq lispm-auth-unlock-window-function sentinel) "
-            "    (error \"Reinitialized lispm-auth-unlock-window-function\")) "
-            "  (when lispm-auth-unlock-fullscreen-function "
-            "    (error \"Reinitialized nil lispm-auth-unlock-fullscreen-function\")) "
-            "  (unless (eq lispm-auth-password-function #'read-passwd) "
-            "    (error \"Clobbered explicit read-passwd\"))))"
+            "(let ((after-load-count 0)) "
+            "  (with-eval-after-load 'lispm-auth-window "
+            "    (setq after-load-count (1+ after-load-count))) "
+            "  (require 'lispm-auth-window) "
+            "  (let ((sentinel (lambda () 'custom-window))) "
+            "    (setq lispm-auth-unlock-window-function sentinel "
+            "          lispm-auth-unlock-fullscreen-function nil "
+            "          lispm-auth-password-function #'read-passwd) "
+            "    (require 'lispm-auth) "
+            "    (unless (= after-load-count 1) "
+            "      (error \"with-eval-after-load ran %d times\" after-load-count)) "
+            "    (unless (eq lispm-auth-unlock-window-function sentinel) "
+            "      (error \"Reinitialized lispm-auth-unlock-window-function\")) "
+            "    (when lispm-auth-unlock-fullscreen-function "
+            "      (error \"Reinitialized nil lispm-auth-unlock-fullscreen-function\")) "
+            "    (unless (eq lispm-auth-password-function #'read-passwd) "
+            "      (error \"Clobbered explicit read-passwd\"))))"
         )
         subprocess.run(
             [emacs, "-Q", "--batch", "-L", str(extracted), "--eval", mixed_expr],

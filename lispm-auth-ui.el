@@ -574,31 +574,41 @@ chrome bars while open and restore them on close."
       (let ((frame (selected-frame)))
         (cond
          ((lispm-auth--page-windowed-p page)
-          (setf (plist-get page :frame) frame
-                (plist-get page :window-configuration)
-                (current-window-configuration frame)
-                (plist-get page :frame-parameters)
-                (append
-                 (mapcar (lambda (parameter)
-                           (cons parameter (frame-parameter frame parameter)))
-                         '(background-color foreground-color))
-                 (unless (frame-visible-p frame)
-                   (set-frame-parameter frame 'visibility t)
-                   '((visibility . nil)))))
+          (let* ((real-frame-p (and (framep frame) (frame-live-p frame)))
+                 (vis (frame-visible-p frame)))
+            (plist-put page :fringe-background
+                       (and real-frame-p (face-attribute 'fringe :background frame)))
+            (setf (plist-get page :frame) frame
+                  (plist-get page :window-configuration)
+                  (current-window-configuration frame)
+                  (plist-get page :frame-parameters)
+                  (append
+                   (mapcar (lambda (parameter)
+                             (cons parameter (frame-parameter frame parameter)))
+                           '(background-color foreground-color))
+                   (unless (eq vis t)
+                     (if (eq vis 'icon)
+                         (make-frame-visible frame)
+                       (set-frame-parameter frame 'visibility t))
+                     (list (cons 'visibility vis))))))
           (lispm-auth--page-fill-frame frame buffer))
          (t
           (let ((screen (and (framep frame)
                              (frame-live-p frame)
-                             (not (frame-visible-p frame))
+                             (not (eq (frame-visible-p frame) t))
                              (lispm-auth--screen-frame))))
             (when (and (framep screen)
                        (frame-live-p screen)
-                       (frame-visible-p screen))
+                       (eq (frame-visible-p screen) t))
+              (unless (eq screen frame)
+                (plist-put page :caller-frame frame))
               (select-frame screen)
               (setq frame screen)))
-          (let ((was-hidden (and (framep frame)
-                                 (frame-live-p frame)
-                                 (not (frame-visible-p frame)))))
+          (let* ((real-frame-p (and (framep frame) (frame-live-p frame)))
+                 (vis (if real-frame-p (frame-visible-p frame) t))
+                 (needs-reveal (and real-frame-p (not (eq vis t)))))
+            (plist-put page :fringe-background
+                       (and real-frame-p (face-attribute 'fringe :background frame)))
             (setf (plist-get page :frame) frame
                   (plist-get page :window-configuration)
                   (current-window-configuration)
@@ -607,11 +617,11 @@ chrome bars while open and restore them on close."
                    (mapcar (lambda (parameter)
                              (cons parameter (frame-parameter frame parameter)))
                            '(menu-bar-lines tool-bar-lines tab-bar-lines))
-                   (when was-hidden
-                     '((visibility . nil)))))
+                   (when needs-reveal
+                     (list (cons 'visibility vis)))))
             (when (frame-live-p frame)
-              (when was-hidden
-                (set-frame-parameter frame 'visibility t))
+              (when needs-reveal
+                (make-frame-visible frame))
               (dolist (parameter '(menu-bar-lines tool-bar-lines tab-bar-lines))
                 (set-frame-parameter frame parameter 0))))
           (lispm-auth--page-fill-frame frame buffer t)))))
@@ -624,13 +634,22 @@ chrome bars while open and restore them on close."
   (let ((buffer (plist-get page :buffer))
         (configuration (plist-get page :window-configuration))
         (frame (plist-get page :frame))
+        (caller-frame (plist-get page :caller-frame))
+        (fringe-bg (plist-get page :fringe-background))
         (parameters (plist-get page :frame-parameters)))
     (unwind-protect
         (progn
           (when (frame-live-p frame)
+            (when (and fringe-bg (framep frame))
+              (condition-case nil
+                  (set-face-attribute 'fringe frame :background fringe-bg)
+                (error nil)))
             (dolist (parameter parameters)
               (condition-case nil
-                  (set-frame-parameter frame (car parameter) (cdr parameter))
+                  (if (and (eq (car parameter) 'visibility)
+                           (eq (cdr parameter) 'icon))
+                      (iconify-frame frame)
+                    (set-frame-parameter frame (car parameter) (cdr parameter)))
                 (error nil))))
           (when (window-configuration-p configuration)
             (condition-case nil
@@ -638,6 +657,12 @@ chrome bars while open and restore them on close."
               (error nil)))
           (when (buffer-live-p buffer)
             (kill-buffer buffer)))
+      (when (and caller-frame
+                 (frame-live-p caller-frame)
+                 (not (eq caller-frame (selected-frame))))
+        (condition-case nil
+            (select-frame caller-frame)
+          (error nil)))
       (dolist (key '(:password :first))
         (let ((value (plist-get page key)))
           ;; `:result' is the very string `lispm-auth--page-read' returns,
@@ -650,7 +675,11 @@ chrome bars while open and restore them on close."
             (plist-get page :first) nil
             (plist-get page :frame) nil
             (plist-get page :frame-parameters) nil
-            (plist-get page :window-configuration) nil))))
+            (plist-get page :window-configuration) nil)
+      (when (plist-member page :caller-frame)
+        (plist-put page :caller-frame nil))
+      (when (plist-member page :fringe-background)
+        (plist-put page :fringe-background nil)))))
 
 (defalias 'lispm-auth-page-hide #'lispm-auth--page-hide)
 
@@ -775,6 +804,8 @@ PROMPT is the field prompt, CONFIRM non-nil asks twice, MESSAGE is shown below."
                     :done nil
                     :buffer nil
                     :frame nil
+                    :caller-frame nil
+                    :fringe-background nil
                     :frame-parameters nil
                     :slide nil
                     :window-configuration nil)))

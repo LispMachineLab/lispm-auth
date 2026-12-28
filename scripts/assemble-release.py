@@ -81,6 +81,16 @@ def _module_code_body(name, text):
     body = text[code_match.end():end_match.start()]
     body = INTERNAL_REQUIRE_RE.sub("", body)
     body = INTERNAL_DECLARE_RE.sub("", body)
+    feature = name[:-3]
+    provide_pattern = rf"^\(provide '{re.escape(feature)}\)\s*$"
+    body, count = re.subn(
+        provide_pattern,
+        f"(unless (featurep '{feature})\n  (provide '{feature}))",
+        body,
+        flags=re.M,
+    )
+    if count != 1:
+        raise ValueError("Module provide form missing/ambiguous: " + name)
     return body.strip()
 
 

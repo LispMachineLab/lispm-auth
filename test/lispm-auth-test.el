@@ -2603,17 +2603,29 @@ Starting a solo application uses `lispm-auth-unlock-window', while starting
         (should-not called)))))
 
 (ert-deftest lispm-auth-test-page-show-reveals-hidden-frame-in-fullscreen ()
-  "Full-screen `lispm-auth--page-show' reveals a hidden frame and records restore state."
+  "Full-screen `lispm-auth--page-show' reveals hidden or iconified frames and restores state."
   (let* ((frame (selected-frame))
-         (visibility-set nil)
+         (revealed nil)
+         (iconified nil)
+         (restored-fringe nil)
          (page (list :stage 'single :operation 'unlock :prompt "LispM password: "
-                     :buffer nil :frame nil :frame-parameters nil
+                     :buffer nil :frame nil :caller-frame nil
+                     :fringe-background nil :frame-parameters nil
                      :window-configuration nil)))
-    (cl-letf (((symbol-function 'frame-visible-p) (lambda (_f) nil))
-              ((symbol-function 'set-frame-parameter)
-               (lambda (f param val)
-                 (when (and (eq f frame) (eq param 'visibility))
-                   (setq visibility-set val))))
+    (cl-letf (((symbol-function 'frame-visible-p) (lambda (_f) 'icon))
+              ((symbol-function 'make-frame-visible)
+               (lambda (f) (when (eq f frame) (setq revealed t))))
+              ((symbol-function 'iconify-frame)
+               (lambda (f) (when (eq f frame) (setq iconified t))))
+              ((symbol-function 'face-attribute)
+               (lambda (face attr &optional _f &rest _)
+                 (if (and (eq face 'fringe) (eq attr :background))
+                     "#123456"
+                   'unspecified)))
+              ((symbol-function 'set-face-attribute)
+               (lambda (face f &rest args)
+                 (when (and (eq face 'fringe) (eq f frame))
+                   (setq restored-fringe (plist-get args :background)))))
               ((symbol-function 'lispm-auth--page-fill-frame) #'ignore)
               ((symbol-function 'lispm-auth--page-redraw) #'ignore))
       (let ((noninteractive nil)
@@ -2622,9 +2634,53 @@ Starting a solo application uses `lispm-auth-unlock-window', while starting
         (unwind-protect
             (progn
               (lispm-auth--page-show page)
-              (should (eq visibility-set t))
+              (should revealed)
               (should (equal (assq 'visibility (plist-get page :frame-parameters))
-                             '(visibility . nil))))
+                             '(visibility . icon)))
+              (should (equal (plist-get page :fringe-background) "#123456"))
+              (lispm-auth--page-hide page)
+              (should iconified)
+              (should (equal restored-fringe "#123456"))
+              (should-not (plist-get page :fringe-background)))
+          (when (buffer-live-p (plist-get page :buffer))
+            (kill-buffer (plist-get page :buffer))))))))
+
+(ert-deftest lispm-auth-test-page-hide-restores-caller-frame ()
+  "Switching to a visible host screen frame restores the caller frame on hide."
+  (let* ((caller (selected-frame))
+         (selected-frames nil)
+         (screen 'visible-host-screen)
+         (page (list :stage 'single :operation 'unlock :prompt "LispM password: "
+                     :buffer nil :frame nil :caller-frame nil
+                     :fringe-background nil :frame-parameters nil
+                     :window-configuration nil)))
+    (cl-letf (((symbol-function 'framep)
+               (lambda (f) (or (eq f caller) (eq f screen))))
+              ((symbol-function 'frame-live-p)
+               (lambda (f) (or (eq f caller) (eq f screen))))
+              ((symbol-function 'frame-visible-p)
+               (lambda (f) (if (eq f screen) t nil)))
+              ((symbol-function 'frame-parameter) (lambda (_f _p) 0))
+              ((symbol-function 'set-frame-parameter) #'ignore)
+              ((symbol-function 'face-attribute) (lambda (&rest _) 'unspecified))
+              ((symbol-function 'set-face-attribute) #'ignore)
+              ((symbol-function 'select-frame)
+               (lambda (f &optional _norecord) (push f selected-frames)))
+              ((symbol-function 'lispm-auth--page-fill-frame) #'ignore)
+              ((symbol-function 'lispm-auth--page-redraw) #'ignore))
+      (let ((noninteractive nil)
+            (lispm-auth-page-windowed nil)
+            (lispm-auth-screen-frame-function (lambda () screen)))
+        (unwind-protect
+            (progn
+              (lispm-auth--page-show page)
+              (should (eq (plist-get page :frame) screen))
+              (should (eq (plist-get page :caller-frame) caller))
+              (should (eq (car selected-frames) screen))
+              (cl-letf (((symbol-function 'selected-frame) (lambda () screen)))
+                (lispm-auth--page-hide page))
+              (should (eq (car selected-frames) caller))
+              (should-not (plist-get page :caller-frame)))
           (when (buffer-live-p (plist-get page :buffer))
             (kill-buffer (plist-get page :buffer))))))))
 
