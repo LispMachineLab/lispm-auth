@@ -2465,5 +2465,125 @@ Starting a solo application uses `lispm-auth-unlock-window', while starting
              (lambda (text _width _face) (list (concat "UI:" text)))))
     (should (equal (lispm-auth--window-wrap-text "hello" 64) '("UI:hello")))))
 
+(ert-deftest lispm-auth-test-default-password-reader-batch-safe ()
+  "Default password reader returns nil in batch mode without calling `read-passwd'."
+  (let ((called nil))
+    (cl-letf (((symbol-function 'read-passwd)
+               (lambda (&rest _) (setq called t) "should-not-run")))
+      (let ((noninteractive t)
+            (lispm-auth-password-function #'lispm-auth--default-password-reader))
+        (should-not (lispm-auth--prompt-allowed-p))
+        (should-not (lispm-auth--default-password-reader "Password: "))
+        (should-not called))
+      (let ((noninteractive nil))
+        (should (equal (lispm-auth--default-password-reader "Password: " t)
+                       "should-not-run"))
+        (should called)))))
+
+(ert-deftest lispm-auth-test-ui-preserves-explicit-read-passwd ()
+  "Loading `lispm-auth-ui' preserves an explicit `read-passwd' setting."
+  (let ((emacs (expand-file-name invocation-name invocation-directory))
+        (dir lispm-auth--package-directory))
+    (with-temp-buffer
+      (should (zerop (call-process
+                      emacs nil (current-buffer) nil
+                      "-Q" "--batch" "-L" dir
+                      "--eval"
+                      "(progn (require 'lispm-auth-core) (setq lispm-auth-password-function #'read-passwd) (require 'lispm-auth-ui) (unless (eq lispm-auth-password-function #'read-passwd) (error \"Clobbered read-passwd: %S\" lispm-auth-password-function)))"))))
+    (with-temp-buffer
+      (should (zerop (call-process
+                      emacs nil (current-buffer) nil
+                      "-Q" "--batch" "-L" dir
+                      "--eval"
+                      "(progn (require 'lispm-auth-core) (require 'lispm-auth-ui) (unless (eq lispm-auth-password-function #'lispm-auth--read-password) (error \"Expected UI reader: %S\" lispm-auth-password-function)))"))))))
+
+(ert-deftest lispm-auth-test-terminal-mode-skips-dialog-on-password-read ()
+  "Terminal mode never spawns a GUI dialog frame during password reads."
+  (let ((dialog-called nil)
+        (frame-created nil)
+        (events (list ?a ?b 'return)))
+    (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _d) t))
+              ((symbol-function 'lispm-auth--call-in-window)
+               (lambda (fn) (setq dialog-called t) (funcall fn)))
+              ((symbol-function 'make-frame)
+               (lambda (&rest _) (setq frame-created t) (error "Unexpected make-frame"))))
+      (let ((noninteractive nil)
+            (lispm-auth-page-windowed t)
+            (lispm-auth-force-fullscreen nil)
+            (lispm-auth-terminal-mode-predicate (lambda () t))
+            (lispm-auth--page-show-function #'lispm-auth--page-show)
+            (lispm-auth--page-hide-function #'lispm-auth--page-hide)
+            (lispm-auth--page-event-function (lambda () (pop events))))
+        (cl-letf (((symbol-function 'lispm-auth--page-show) #'ignore)
+                  ((symbol-function 'lispm-auth--page-hide) #'ignore))
+          (should (equal (lispm-auth-read-password "LispM password: ") "ab"))
+          (should-not dialog-called)))
+      (let ((noninteractive nil)
+            (lispm-auth-terminal-mode-predicate (lambda () t))
+            (lispm-auth--page-show-function #'lispm-auth--page-show))
+        (should (eq (lispm-auth--call-in-window-1 (lambda () 'inline-ok))
+                    'inline-ok))
+        (should-not frame-created)))))
+
+(ert-deftest lispm-auth-test-secret-available-non-throwing-on-ipc-error ()
+  "IPC process send/EOF errors normalize to `lispm-auth-unavailable' and non-throwing nil."
+  (lispm-auth-test--with-service
+    (let ((lispm-auth--service-verified nil))
+      (cl-letf (((symbol-function 'process-send-string)
+                 (lambda (&rest _)
+                   (error "Process lispm-auth-service not running"))))
+        (should-error (lispm-auth--service "random") :type 'lispm-auth-unavailable)
+        (should-not lispm-auth--service-verified)
+        (should-not (lispm-auth-secret-available-p))))))
+
+(ert-deftest lispm-auth-test-start-apps-isolates-predicate-errors ()
+  "Host predicate errors are skipped for non-secret apps and caught for secret apps."
+  (lispm-auth-test--with-store
+    (let* ((hidden-called nil)
+           (terminal-called nil)
+           (lispm-auth-hidden-predicate
+            (lambda () (setq hidden-called t) (error "hidden predicate boom")))
+           (lispm-auth-terminal-mode-predicate
+            (lambda () (setq terminal-called t) (error "terminal predicate boom"))))
+      ;; App without secret declaration never invokes host predicates.
+      (should-not (lispm-auth-start-apps '(terminal)))
+      (should-not hidden-called)
+      (should-not terminal-called)
+      ;; App declaring secret use catches predicate errors and returns nil.
+      (should-not (lispm-auth-start-apps '(desktop)))
+      (should hidden-called)
+      (should-not (lispm-auth-start-apps '(lispm)))
+      (should terminal-called))))
+
+(ert-deftest lispm-auth-test-page-hide-clears-passwords-on-kill-buffer-hook-error ()
+  "Sensitive password strings are cleared even when `kill-buffer-hook' signals an error."
+  (let* ((buf (generate-new-buffer " *LispM Auth Kill Error Test*"))
+         (pw (copy-sequence "top-secret-password"))
+         (first (copy-sequence "first-secret-password"))
+         (page (list :buffer buf
+                     :password pw
+                     :first first
+                     :result nil
+                     :frame (selected-frame)
+                     :frame-parameters nil
+                     :window-configuration nil)))
+    (unwind-protect
+        (progn
+          (with-current-buffer buf
+            (add-hook 'kill-buffer-hook (lambda () (error "kill-buffer-hook boom")) nil t))
+          (should-error (lispm-auth--page-hide page) :type 'error)
+          (should (equal (plist-get page :password) ""))
+          (should-not (plist-get page :first))
+          (should-not (plist-get page :frame))
+          (should-not (plist-get page :frame-parameters))
+          (should-not (plist-get page :window-configuration))
+          (when (fboundp 'clear-string)
+            (should-not (equal pw "top-secret-password"))
+            (should-not (equal first "first-secret-password"))))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (setq-local kill-buffer-hook nil))
+        (kill-buffer buf)))))
+
 (provide 'lispm-auth-test)
 ;;; lispm-auth-test.el ends here

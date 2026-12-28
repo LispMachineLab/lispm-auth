@@ -13,6 +13,18 @@ import subprocess
 import tarfile
 
 PLATFORMS = ("darwin-arm64", "linux-x86_64", "linux-arm64")
+CLIENT_MODULES = (
+    "lispm-auth-service.el",
+    "lispm-auth-core.el",
+    "lispm-auth-window.el",
+    "lispm-auth-ui.el",
+)
+INTERNAL_REQUIRE_RE = re.compile(
+    r"^\(require 'lispm-auth-(?:service|core|window|ui)\)\n", re.M
+)
+INTERNAL_DECLARE_RE = re.compile(
+    r'^\(declare-function\s+\S+\s+"lispm-auth-(?:service|core|window|ui)"[^\n]*\)\n', re.M
+)
 
 
 def digest(path):
@@ -43,21 +55,57 @@ def write_archive(path, files, prefix):
             archive.addfile(member, io.BytesIO(data))
 
 
-def stamp_client(text, version, pins):
+def stamp_service(text, version, pins):
+    """Stamp release version and SHA256 pins into `lispm-auth-service.el'."""
     if set(pins) != set(PLATFORMS) or any(not re.fullmatch(r"[0-9a-f]{64}", p) for p in pins.values()):
         raise ValueError("Exactly three verified service pins required")
     replacements = [
-        (r"^;; Version: .+$", ";; Version: " + version[1:]),
         (r'\(defconst lispm-auth-service-version "[^"]+"',
          '(defconst lispm-auth-service-version "' + version + '"'),
         (r"(\(defconst lispm-auth-service-sha256\s+)'\(.*?\)\n(?=  \"Alist)",
-         r"\g<1>'(" + "\n      ".join('(\"' + p + '\" . \"' + pins[p] + '\")' for p in PLATFORMS) + ")\n"),
+         r"\g<1>'(" + "\n    ".join('(\"' + p + '\" . \"' + pins[p] + '\")' for p in PLATFORMS) + ")\n"),
     ]
     for pattern, replacement in replacements:
         text, count = re.subn(pattern, replacement, text, flags=re.M | re.S if "sha256" in pattern else re.M)
         if count != 1:
-            raise ValueError("Client release marker missing/ambiguous: " + pattern)
+            raise ValueError("Service release marker missing/ambiguous: " + pattern)
     return text
+
+
+def _module_code_body(name, text):
+    """Return the `;;; Code:' body of an Emacs Lisp module, minus internal requires."""
+    code_match = re.search(r"^;;; Code:\n", text, re.M)
+    end_match = re.search(rf"^;;; {re.escape(name)} ends here\s*$", text, re.M)
+    if not code_match or not end_match or code_match.end() >= end_match.start():
+        raise ValueError("Module code delimiters missing/ambiguous: " + name)
+    body = text[code_match.end():end_match.start()]
+    body = INTERNAL_REQUIRE_RE.sub("", body)
+    body = INTERNAL_DECLARE_RE.sub("", body)
+    return body.strip()
+
+
+def stamp_client(text, version, pins, modules=None):
+    """Stamp `lispm-auth.el' version header and bundle self-contained client modules.
+
+    When MODULES is omitted, TEXT is treated as a combined source containing
+    both the version header and service pin markers.
+    """
+    text, count = re.subn(r"^;; Version: .+$", ";; Version: " + version[1:], text, flags=re.M)
+    if count != 1:
+        raise ValueError("Client release marker missing/ambiguous: ^;; Version: .+$")
+    if modules is None:
+        return stamp_service(text, version, pins)
+    code_match = re.search(r"^;;; Code:\n", text, re.M)
+    end_match = re.search(r"^;;; lispm-auth\.el ends here\s*$", text, re.M)
+    if not code_match or not end_match or code_match.end() >= end_match.start():
+        raise ValueError("Client code delimiters missing/ambiguous: lispm-auth.el")
+    sections = []
+    for name in CLIENT_MODULES:
+        if name not in modules:
+            raise ValueError("Missing client module: " + name)
+        sections.append(f";;;; Embedded module: {name}\n\n" + _module_code_body(name, modules[name]))
+    header = text[:code_match.end()]
+    return header + "\n" + "\n\n".join(sections) + "\n\n(provide 'lispm-auth)\n;;; lispm-auth.el ends here\n"
 
 
 def validate_sources(path, platform, dependencies):
@@ -118,13 +166,18 @@ def assemble(inputs, output, source, version, commit):
         if path.is_symlink() or not path.is_file():
             raise ValueError("Non-regular project source: " + name)
         files[name] = path.read_bytes()
-    original = files["lispm-auth.el"].decode()
-    files["lispm-auth.el"] = stamp_client(original, version, pins).encode()
+    original_service = files["lispm-auth-service.el"].decode()
+    original_client = files["lispm-auth.el"].decode()
+    stamped_service = stamp_service(original_service, version, pins)
+    files["lispm-auth-service.el"] = stamped_service.encode()
+    client_modules = {name: files[name].decode() for name in CLIENT_MODULES}
+    files["lispm-auth.el"] = stamp_client(original_client, version, pins, client_modules).encode()
     output.mkdir(parents=True)
     for asset in assets:
         shutil.copyfile(asset, output / asset.name)
     write_archive(output / f"lispm-auth-client-{version[1:]}.tar.gz", files, "lispm-auth-client-" + version[1:])
-    files["lispm-auth.el"] = original.encode()
+    files["lispm-auth-service.el"] = original_service.encode()
+    files["lispm-auth.el"] = original_client.encode()
     write_archive(output / f"lispm-auth-{version}-source.tar.gz", files, "lispm-auth-" + version)
     shutil.copyfile(source / "LICENSE", output / "LICENSE-AGPL-3.0.txt")
     manifest = {"version": version, "source_commit": commit, "service_sha256": pins,

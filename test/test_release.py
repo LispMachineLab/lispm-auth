@@ -43,10 +43,13 @@ class ReleaseTests(unittest.TestCase):
         self.inputs.mkdir()
         self.source = self.root / "source"
         self.source.mkdir()
-        (self.source / "lispm-auth.el").write_bytes((ROOT / "lispm-auth.el").read_bytes())
+        elisp_files = ("lispm-auth-service.el", "lispm-auth-core.el",
+                       "lispm-auth-window.el", "lispm-auth-ui.el", "lispm-auth.el")
+        for name in elisp_files:
+            (self.source / name).write_bytes((ROOT / name).read_bytes())
         (self.source / "LICENSE").write_text("test project license")
         subprocess.run(["git", "init", "-q", str(self.source)], check=True)
-        subprocess.run(["git", "-C", str(self.source), "add", "LICENSE", "lispm-auth.el"], check=True)
+        subprocess.run(["git", "-C", str(self.source), "add", "LICENSE", *elisp_files], check=True)
         self.output = self.root / "release"
         self.version = "v1.2.3"
         self.commit = "a" * 40
@@ -78,14 +81,88 @@ class ReleaseTests(unittest.TestCase):
         verification.verify(self.output)
         client = assembly.members(self.output / "lispm-auth-client-1.2.3.tar.gz")
         text = client["lispm-auth-client-1.2.3/lispm-auth.el"].decode()
+        service_text = client["lispm-auth-client-1.2.3/lispm-auth-service.el"].decode()
         self.assertIn(";; Version: 1.2.3", text)
-        self.assertIn('(defconst lispm-auth-service-version "v1.2.3"', text)
-        for platform in assembly.PLATFORMS:
-            digest = assembly.digest(self.output / f"lispm-auth-service-v1.2.3-{platform}.tar.gz")
-            self.assertIn(f'("{platform}" . "{digest}")', text)
+        self.assertNotRegex(text, r"^\(require 'lispm-auth-(?:service|core|window|ui)\)$")
+        for content in (text, service_text):
+            self.assertIn('(defconst lispm-auth-service-version "v1.2.3"', content)
+            for platform in assembly.PLATFORMS:
+                digest = assembly.digest(self.output / f"lispm-auth-service-v1.2.3-{platform}.tar.gz")
+                self.assertIn(f'("{platform}" . "{digest}")', content)
+        source_archive = assembly.members(self.output / "lispm-auth-v1.2.3-source.tar.gz")
+        self.assertEqual(source_archive["lispm-auth-v1.2.3/lispm-auth.el"], (ROOT / "lispm-auth.el").read_bytes())
+        self.assertEqual(source_archive["lispm-auth-v1.2.3/lispm-auth-service.el"],
+                         (ROOT / "lispm-auth-service.el").read_bytes())
         self.assertEqual((self.source / "lispm-auth.el").read_bytes(), (ROOT / "lispm-auth.el").read_bytes())
+        self.assertEqual((self.source / "lispm-auth-service.el").read_bytes(),
+                         (ROOT / "lispm-auth-service.el").read_bytes())
         with self.assertRaises(ValueError):
             self.assemble()
+
+    def test_single_file_client_install_and_standalone_service_pins(self):
+        """Verify lispm-desktop-deps single-file extraction and standalone module loads."""
+        import shutil
+        emacs = shutil.which("emacs")
+        if not emacs:
+            self.skipTest("emacs not available")
+        self.assemble()
+        client = assembly.members(self.output / "lispm-auth-client-1.2.3.tar.gz")
+        expected_pins = {
+            p: assembly.digest(self.output / f"lispm-auth-service-v1.2.3-{p}.tar.gz")
+            for p in assembly.PLATFORMS
+        }
+        # 1. Isolated single-file install (lispm-desktop-deps--auth-install contract).
+        isolated = self.root / "isolated-client"
+        isolated.mkdir()
+        (isolated / "lispm-auth.el").write_bytes(client["lispm-auth-client-1.2.3/lispm-auth.el"])
+        check_expr = (
+            "(progn "
+            "(require 'lispm-auth) "
+            "(dolist (f '(lispm-auth-service lispm-auth-core lispm-auth-window lispm-auth-ui lispm-auth)) "
+            "  (unless (featurep f) (error \"Missing feature: %s\" f))) "
+            "(princ (format \"%s\\n\" lispm-auth-service-version)) "
+            "(dolist (p lispm-auth-service-sha256) "
+            "  (princ (format \"%s=%s\\n\" (car p) (cdr p)))))"
+        )
+        proc = subprocess.run(
+            [emacs, "-Q", "--batch", "-L", str(isolated), "--eval", check_expr],
+            capture_output=True, text=True, check=True, timeout=30,
+        )
+        lines = proc.stdout.strip().splitlines()
+        self.assertEqual(lines[0], "v1.2.3")
+        got_pins = dict(line.split("=", 1) for line in lines[1:])
+        self.assertEqual(got_pins, expected_pins)
+        # Byte-compiling the isolated single-file client must succeed with zero warnings.
+        subprocess.run(
+            [emacs, "-Q", "--batch", "-L", str(isolated),
+             "--eval", "(setq byte-compile-error-on-warn t)",
+             "-f", "batch-byte-compile", str(isolated / "lispm-auth.el")],
+            capture_output=True, text=True, check=True, timeout=30,
+        )
+        # 2. Full archive extraction: standalone `lispm-auth-service' and `lispm-auth-core'
+        # must also receive the stamped pins.
+        extracted = self.root / "full-client"
+        extracted.mkdir()
+        prefix = "lispm-auth-client-1.2.3/"
+        for name, data in client.items():
+            if data is not None and name.startswith(prefix):
+                dest = extracted / name[len(prefix):]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+        for feature in ("lispm-auth-service", "lispm-auth-core"):
+            expr = (
+                f"(progn (require '{feature}) "
+                "(princ (format \"%s\\n\" lispm-auth-service-version)) "
+                "(dolist (p lispm-auth-service-sha256) "
+                "  (princ (format \"%s=%s\\n\" (car p) (cdr p)))))"
+            )
+            proc = subprocess.run(
+                [emacs, "-Q", "--batch", "-L", str(extracted), "--eval", expr],
+                capture_output=True, text=True, check=True, timeout=30,
+            )
+            lines = proc.stdout.strip().splitlines()
+            self.assertEqual(lines[0], "v1.2.3")
+            self.assertEqual(dict(line.split("=", 1) for line in lines[1:]), expected_pins)
 
     def test_official_platform_sets_and_workflow_agree(self):
         packaging = load("package-service")
@@ -112,7 +189,7 @@ class ReleaseTests(unittest.TestCase):
         pins = {p: "a" * 64 for p in assembly.PLATFORMS}
         pins["darwin-x86_64"] = "b" * 64
         with self.assertRaisesRegex(ValueError, "Exactly three verified service pins"):
-            assembly.stamp_client((ROOT / "lispm-auth.el").read_text(), self.version, pins)
+            assembly.stamp_service((ROOT / "lispm-auth-service.el").read_text(), self.version, pins)
         self.assemble()
         manifest_path = self.output / "RELEASE-MANIFEST.json"
         manifest = json.loads(manifest_path.read_text())
@@ -184,9 +261,11 @@ class ReleaseTests(unittest.TestCase):
             verification.verify(self.output)
 
     def test_missing_client_marker_fails(self):
+        pins = {p: "a" * 64 for p in assembly.PLATFORMS}
         with self.assertRaises(ValueError):
-            assembly.stamp_client("no markers", self.version,
-                                  {p: "a" * 64 for p in assembly.PLATFORMS})
+            assembly.stamp_service("no markers", self.version, pins)
+        with self.assertRaises(ValueError):
+            assembly.stamp_client("no markers", self.version, pins)
 
 
 class SourceCollectorTests(unittest.TestCase):

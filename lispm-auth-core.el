@@ -81,12 +81,22 @@ A request to say otherwise is refused, and nothing of it is kept.")
 `desktop' is one of them, and Control Panels may revoke it; `lispm' is
 always required, see `lispm-auth-always-required'.")
 
-(defvar lispm-auth-password-function #'read-passwd
+(defun lispm-auth--default-password-reader (prompt &optional confirm)
+  "Read a password at PROMPT, asking twice when CONFIRM is non-nil.
+Return nil in a batch Emacs instead of blocking on stdin."
+  (if noninteractive
+      (progn
+        (message "LispM Auth: a password is needed, and this Emacs cannot ask for one")
+        nil)
+    (read-passwd prompt confirm)))
+
+(defvar lispm-auth-password-function #'lispm-auth--default-password-reader
   "Function asking the user for the password.
 It is called with a prompt and, non-nil, whether to ask for the
 password twice, as `read-passwd' does; it returns the password, or nil
-when the user gave none.  Loading `lispm-auth-ui' sets this to the
-password page reader.  Tests replace it.")
+when the user gave none.  Loading `lispm-auth-ui' replaces the default
+reader with the password page reader while preserving any custom value.
+Tests replace it.")
 
 (defvar lispm-auth--changing nil
   "Non-nil while asking for a password that replaces another.")
@@ -691,7 +701,8 @@ Make a store with a new password when there is none yet.  Signal
   "Return non-nil when the store may ask for its password here."
   (not (and noninteractive
             (memq lispm-auth-password-function
-                  '(read-passwd lispm-auth-read-password lispm-auth--read-password)))))
+                  '(read-passwd lispm-auth--default-password-reader
+                                lispm-auth-read-password lispm-auth--read-password)))))
 
 (defun lispm-auth--check-current-password ()
   "Ask for the password the store has, and return non-nil when it opens it.
@@ -823,18 +834,18 @@ started hidden as a solo application, use full-screen unlock; otherwise
 use windowed unlock.  Return non-nil when the store is open afterwards.
 An error here is shown as a message and answers nil, so that it cannot
 break the start of an application."
-  (let ((fullscreen-p (and (or (memq 'desktop apps)
-                               (lispm-auth--terminal-mode-p))
-                           (not lispm-auth-page-windowed)
-                           (not (lispm-auth-started-hidden-p)))))
-    (when (seq-some #'lispm-auth-app-requires-password-p apps)
-      (let ((lispm-auth--starting-apps apps))
-        (condition-case err
+  (when (seq-some #'lispm-auth-app-requires-password-p apps)
+    (let ((lispm-auth--starting-apps apps))
+      (condition-case err
+          (let ((fullscreen-p (and (or (memq 'desktop apps)
+                                       (lispm-auth--terminal-mode-p))
+                                   (not lispm-auth-page-windowed)
+                                   (not (lispm-auth-started-hidden-p)))))
             (and (lispm-auth-unlock (if fullscreen-p 'fullscreen 'window))
-                 t)
-          (error
-           (message "LispM Auth: %s" (error-message-string err))
-           nil))))))
+                 t))
+        (error
+         (message "LispM Auth: %s" (error-message-string err))
+         nil)))))
 
 (defun lispm-auth-start-app (app)
   "Open the store at the start of APP, when APP declares secret use.

@@ -45,12 +45,10 @@
   (file-name-directory (or load-file-name buffer-file-name))
   "Directory holding LispM Auth and its Common Lisp service.")
 
-;; Fallback declarations when `lispm-auth-service' is loaded standalone;
-;; `lispm-auth.el' stamps the release pins with `defconst' before requiring core.
-(defvar lispm-auth-service-version "v0.2.8"
+(defconst lispm-auth-service-version "v0.2.8"
   "Fixed service release used by this client; never a moving latest URL.")
 
-(defvar lispm-auth-service-sha256
+(defconst lispm-auth-service-sha256
   '(("darwin-arm64" . "883b7b863260f4c81e3739f9b0fb6948730f2c184cc614c8544b8347b2e3e4d7")
     ("linux-x86_64" . "fd974f8a1eea6a6b39c7e34e0285d1dd607e2b8ad9c952c231be6ddefb00104e")
     ("linux-arm64" . "e5d2bad8408e035fcf1956c6cc860b8857b6076d9f8960656cd9777190158677"))
@@ -356,8 +354,13 @@ Return its hexadecimal result.  Never retain or display its stderr."
                                         lispm-auth-service-output-limit)
                                      (setq overflow t)
                                    (setq output (concat output data))))))
-                (process-send-string process request)
-                (process-send-eof process)
+                (condition-case nil
+                    (progn
+                      (process-send-string process request)
+                      (process-send-eof process))
+                  (error
+                   (setq lispm-auth--service-verified nil)
+                   (signal 'lispm-auth-unavailable '("Crypto service failed"))))
                 (while (and (process-live-p process) (not overflow))
                   (accept-process-output process 0.1))
                 ;; Drain any output delivered with process termination.

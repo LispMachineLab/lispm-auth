@@ -671,7 +671,9 @@ PARENT is the parent frame or nil; SCREEN-W and SCREEN-H give centering bounds."
   "Open a 520x240 dialog frame on a graphical display and call FUNCTION in it."
   (if (or noninteractive
           (not (display-graphic-p))
-          (eq lispm-auth-password-function #'read-passwd)
+          (lispm-auth--terminal-mode-p)
+          (memq lispm-auth-password-function
+                '(read-passwd lispm-auth--default-password-reader))
           (and (boundp 'lispm-auth--page-show-function)
                (not (eq lispm-auth--page-show-function #'lispm-auth--page-show)))
           (lispm-auth--dialog-frame-p (selected-frame)))

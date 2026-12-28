@@ -608,30 +608,32 @@ chrome bars while open and restore them on close."
         (configuration (plist-get page :window-configuration))
         (frame (plist-get page :frame))
         (parameters (plist-get page :frame-parameters)))
-    (when (frame-live-p frame)
-      (dolist (parameter parameters)
-        (condition-case nil
-            (set-frame-parameter frame (car parameter) (cdr parameter))
-          (error nil))))
-    (when (window-configuration-p configuration)
-      (condition-case nil
-          (set-window-configuration configuration)
-        (error nil)))
-    (when (buffer-live-p buffer)
-      (kill-buffer buffer))
-    (dolist (key '(:password :first))
-      (let ((value (plist-get page key)))
-        ;; `:result' is the very string `lispm-auth--page-read' returns,
-        ;; and the store is encrypted with it once the page is gone:
-        ;; clearing it here would answer with NUL characters.
-        (when (and (stringp value) (> (length value) 0)
-                   (not (eq value (plist-get page :result))))
-          (lispm-auth--clear-string value))))
-    (setf (plist-get page :password) ""
-          (plist-get page :first) nil
-          (plist-get page :frame) nil
-          (plist-get page :frame-parameters) nil
-          (plist-get page :window-configuration) nil)))
+    (unwind-protect
+        (progn
+          (when (frame-live-p frame)
+            (dolist (parameter parameters)
+              (condition-case nil
+                  (set-frame-parameter frame (car parameter) (cdr parameter))
+                (error nil))))
+          (when (window-configuration-p configuration)
+            (condition-case nil
+                (set-window-configuration configuration)
+              (error nil)))
+          (when (buffer-live-p buffer)
+            (kill-buffer buffer)))
+      (dolist (key '(:password :first))
+        (let ((value (plist-get page key)))
+          ;; `:result' is the very string `lispm-auth--page-read' returns,
+          ;; and the store is encrypted with it once the page is gone:
+          ;; clearing it here would answer with NUL characters.
+          (when (and (stringp value) (> (length value) 0)
+                     (not (eq value (plist-get page :result))))
+            (lispm-auth--clear-string value))))
+      (setf (plist-get page :password) ""
+            (plist-get page :first) nil
+            (plist-get page :frame) nil
+            (plist-get page :frame-parameters) nil
+            (plist-get page :window-configuration) nil))))
 
 (defalias 'lispm-auth-page-hide #'lispm-auth--page-hide)
 
@@ -781,6 +783,7 @@ password, or nil when Escape was pressed."
   (if (and (not noninteractive)
            (display-graphic-p)
            (not lispm-auth-force-fullscreen)
+           (not (lispm-auth--terminal-mode-p))
            (eq lispm-auth--page-show-function #'lispm-auth--page-show)
            (not (lispm-auth--dialog-frame-p (selected-frame)))
            (or lispm-auth-page-windowed
@@ -806,7 +809,7 @@ which cannot ask."
 
 (defalias 'lispm-auth-read-password #'lispm-auth--read-password)
 
-(when (eq lispm-auth-password-function #'read-passwd)
+(when (eq lispm-auth-password-function #'lispm-auth--default-password-reader)
   (setq lispm-auth-password-function #'lispm-auth--read-password))
 
 (provide 'lispm-auth-ui)
