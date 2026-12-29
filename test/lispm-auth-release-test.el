@@ -32,4 +32,18 @@
             (should-error (lispm-auth-install-service archive) :type 'user-error))
         (delete-directory root t)))))
 
+(ert-deftest lispm-auth-release-test-standalone-service-pins ()
+  "Standalone `lispm-auth-service' and `lispm-auth-core' carry the stamped pins."
+  (let* ((version (getenv "LISPM_AUTH_EXPECTED_VERSION"))
+         (emacs (expand-file-name invocation-name invocation-directory)))
+    (should (and version (not (string-empty-p version))))
+    (dolist (feature '("lispm-auth-service" "lispm-auth-core"))
+      (with-temp-buffer
+        (should (zerop (call-process
+                        emacs nil (current-buffer) nil
+                        "-Q" "--batch" "-L" lispm-auth--package-directory
+                        "--eval"
+                        (format "(progn (require '%s) (unless (equal lispm-auth-service-version %S) (error \"version mismatch\")) (unless (= (length lispm-auth-service-sha256) 3) (error \"pin count mismatch\")))"
+                                feature version))))))))
+
 (provide 'lispm-auth-release-test)

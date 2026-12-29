@@ -81,12 +81,22 @@ A request to say otherwise is refused, and nothing of it is kept.")
 `desktop' is one of them, and Control Panels may revoke it; `lispm' is
 always required, see `lispm-auth-always-required'.")
 
-(defvar lispm-auth-password-function #'read-passwd
+(defun lispm-auth--default-password-reader (prompt &optional confirm)
+  "Read a password at PROMPT, asking twice when CONFIRM is non-nil.
+Return nil in a batch Emacs instead of blocking on stdin."
+  (if noninteractive
+      (progn
+        (message "LispM Auth: a password is needed, and this Emacs cannot ask for one")
+        nil)
+    (read-passwd prompt confirm)))
+
+(defvar lispm-auth-password-function #'lispm-auth--default-password-reader
   "Function asking the user for the password.
 It is called with a prompt and, non-nil, whether to ask for the
 password twice, as `read-passwd' does; it returns the password, or nil
-when the user gave none.  Loading `lispm-auth-ui' sets this to the
-password page reader.  Tests replace it.")
+when the user gave none.  Loading `lispm-auth-ui' replaces the default
+reader with the password page reader while preserving any custom value.
+Tests replace it.")
 
 (defvar lispm-auth--changing nil
   "Non-nil while asking for a password that replaces another.")
@@ -504,7 +514,8 @@ resetting, and return t when reset or nil when cancelled."
     (message "%s" (lispm-auth-translate "LispM Auth: the secret store has been reset."))
     t))
 
-(add-hook 'suspend-resume-hook #'lispm-auth--lock-if-stale)
+(unless (featurep 'lispm-auth-core)
+  (add-hook 'suspend-resume-hook #'lispm-auth--lock-if-stale))
 
 ;;;; Secret CRUD
 
@@ -575,14 +586,24 @@ Unsupported old stores are never migrated or overwritten."
   (lispm-auth--check-store-format)
   (lispm-auth--read-data-key password))
 
+(defun lispm-auth--ask-password (prompt &optional confirm)
+  "Ask for a password at PROMPT, twice when CONFIRM is non-nil.
+Return nil without calling `lispm-auth-password-function' when
+`lispm-auth--prompt-allowed-p' is nil."
+  (if (lispm-auth--prompt-allowed-p)
+      (if confirm
+          (funcall lispm-auth-password-function prompt confirm)
+        (funcall lispm-auth-password-function prompt))
+    (message "LispM Auth: a password is needed, and this Emacs cannot ask for one")
+    nil))
+
 (defun lispm-auth--create ()
   "Make a store with a new password; return non-nil when it was made."
   (lispm-auth--check-store-format)
   (when (lispm-auth-store-exists-p)
     (signal 'lispm-auth-error '("A store already exists")))
   (let* ((lispm-auth-password-message nil)
-         (password (funcall lispm-auth-password-function
-                            "New LispM password: " t)))
+         (password (lispm-auth--ask-password "New LispM password: " t)))
     (cond
      ((or (null password) (string-empty-p password))
       (message "LispM Auth: no password given, so no store was made")
@@ -617,7 +638,7 @@ forgotten store after double confirmation and set a fresh password."
         (lispm-auth-password-message nil))
     (while (and (not done) (not cancelled)
                 (< attempt lispm-auth-password-attempts))
-      (setq password (funcall lispm-auth-password-function "LispM password: "))
+      (setq password (lispm-auth--ask-password "LispM password: "))
       (cond
        ((eq password 'change)
         (setq changing t
@@ -691,7 +712,8 @@ Make a store with a new password when there is none yet.  Signal
   "Return non-nil when the store may ask for its password here."
   (not (and noninteractive
             (memq lispm-auth-password-function
-                  '(read-passwd lispm-auth-read-password lispm-auth--read-password)))))
+                  '(read-passwd lispm-auth--default-password-reader
+                                lispm-auth-read-password lispm-auth--read-password)))))
 
 (defun lispm-auth--check-current-password ()
   "Ask for the password the store has, and return non-nil when it opens it.
@@ -702,8 +724,7 @@ the password is only tried against it."
         (ok nil))
     (while (and (not ok) (< attempt lispm-auth-password-attempts))
       (let ((password (let ((lispm-auth-password-message message))
-                        (funcall lispm-auth-password-function
-                                 "LispM password: "))))
+                        (lispm-auth--ask-password "LispM password: "))))
         (cond
          ((or (null password) (string-empty-p password)
               (memq password '(change reset)))
@@ -742,8 +763,7 @@ secret is encrypted anew.  Return non-nil when the password changed."
         (user-error "LispM Auth: the store is not open")))
     (let ((password (or new-password
                         (let ((lispm-auth-password-message nil))
-                          (funcall lispm-auth-password-function
-                                   "New LispM password: " t)))))
+                          (lispm-auth--ask-password "New LispM password: " t)))))
       (cond
        ((or (null password) (string-empty-p password))
         (user-error "LispM Auth: no password given, so it is unchanged"))
@@ -823,18 +843,18 @@ started hidden as a solo application, use full-screen unlock; otherwise
 use windowed unlock.  Return non-nil when the store is open afterwards.
 An error here is shown as a message and answers nil, so that it cannot
 break the start of an application."
-  (let ((fullscreen-p (and (or (memq 'desktop apps)
-                               (lispm-auth--terminal-mode-p))
-                           (not lispm-auth-page-windowed)
-                           (not (lispm-auth-started-hidden-p)))))
-    (when (seq-some #'lispm-auth-app-requires-password-p apps)
-      (let ((lispm-auth--starting-apps apps))
-        (condition-case err
+  (when (seq-some #'lispm-auth-app-requires-password-p apps)
+    (let ((lispm-auth--starting-apps apps))
+      (condition-case err
+          (let ((fullscreen-p (and (or (memq 'desktop apps)
+                                       (lispm-auth--terminal-mode-p))
+                                   (not lispm-auth-page-windowed)
+                                   (not (lispm-auth-started-hidden-p)))))
             (and (lispm-auth-unlock (if fullscreen-p 'fullscreen 'window))
-                 t)
-          (error
-           (message "LispM Auth: %s" (error-message-string err))
-           nil))))))
+                 t))
+        (error
+         (message "LispM Auth: %s" (error-message-string err))
+         nil)))))
 
 (defun lispm-auth-start-app (app)
   "Open the store at the start of APP, when APP declares secret use.
@@ -899,11 +919,12 @@ That is: the Common Lisp crypto service can run."
 
 (defalias 'lispm-auth--secret-available #'lispm-auth-secret-available-p)
 
-(add-hook 'lispm-secret-get-functions #'lispm-auth--secret-get)
-(add-hook 'lispm-secret-exists-functions #'lispm-auth--secret-exists)
-(add-hook 'lispm-secret-set-functions #'lispm-auth--secret-set)
-(add-hook 'lispm-secret-delete-functions #'lispm-auth--secret-delete)
-(add-hook 'lispm-secret-available-functions #'lispm-auth--secret-available)
+(unless (featurep 'lispm-auth-core)
+  (add-hook 'lispm-secret-get-functions #'lispm-auth--secret-get)
+  (add-hook 'lispm-secret-exists-functions #'lispm-auth--secret-exists)
+  (add-hook 'lispm-secret-set-functions #'lispm-auth--secret-set)
+  (add-hook 'lispm-secret-delete-functions #'lispm-auth--secret-delete)
+  (add-hook 'lispm-secret-available-functions #'lispm-auth--secret-available))
 
 (provide 'lispm-auth-core)
 ;;; lispm-auth-core.el ends here

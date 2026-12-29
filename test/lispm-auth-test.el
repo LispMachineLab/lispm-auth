@@ -2345,8 +2345,9 @@ Starting a solo application uses `lispm-auth-unlock-window', while starting
                        (memq f '(child strip popup hidden-child unrelated)))))
                 ((symbol-function 'frame-visible-p)
                  (lambda (f)
-                   (or (eq f screen)
-                       (memq f '(child strip popup unrelated)))))
+                   (and (or (eq f screen)
+                            (memq f '(child strip popup unrelated)))
+                        t)))
                 ((symbol-function 'frame-parent)
                  (lambda (f) (alist-get f parents)))
                 ((symbol-function 'make-frame-invisible)
@@ -2380,7 +2381,11 @@ Starting a solo application uses `lispm-auth-unlock-window', while starting
           (goto-char (point-min))
           (should (string-match-p "lexical-binding: t"
                                   (buffer-substring (point-min) (line-end-position))))
-          (should (< (count-lines (point-min) (point-max)) 1000))
+          (unless (and (equal file "lispm-auth.el")
+                       (save-excursion
+                         (goto-char (point-min))
+                         (search-forward ";; Generated self-contained LispM Auth client bundle." nil t)))
+            (should (< (count-lines (point-min) (point-max)) 1000)))
           (should-not (re-search-forward "lispm-desktop-\\|lispm-ui-alert--wrap" nil t)))))))
 
 (ert-deftest lispm-auth-test-public-api-contracts ()
@@ -2464,6 +2469,299 @@ Starting a solo application uses `lispm-auth-unlock-window', while starting
   (cl-letf (((symbol-function 'lispm-ui-alert-wrap)
              (lambda (text _width _face) (list (concat "UI:" text)))))
     (should (equal (lispm-auth--window-wrap-text "hello" 64) '("UI:hello")))))
+
+(ert-deftest lispm-auth-test-default-password-reader-batch-safe ()
+  "Default password reader returns nil in batch mode without calling `read-passwd'."
+  (let ((called nil))
+    (cl-letf (((symbol-function 'read-passwd)
+               (lambda (&rest _) (setq called t) "should-not-run")))
+      (let ((noninteractive t)
+            (lispm-auth-password-function #'lispm-auth--default-password-reader))
+        (should-not (lispm-auth--prompt-allowed-p))
+        (should-not (lispm-auth--default-password-reader "Password: "))
+        (should-not called))
+      (let ((noninteractive nil))
+        (should (equal (lispm-auth--default-password-reader "Password: " t)
+                       "should-not-run"))
+        (should called)))))
+
+(ert-deftest lispm-auth-test-ui-preserves-explicit-read-passwd ()
+  "Loading `lispm-auth-ui' preserves an explicit `read-passwd' setting."
+  (let ((emacs (expand-file-name invocation-name invocation-directory))
+        (dir lispm-auth--package-directory))
+    (with-temp-buffer
+      (should (zerop (call-process
+                      emacs nil (current-buffer) nil
+                      "-Q" "--batch" "-L" dir
+                      "--eval"
+                      "(progn (require 'lispm-auth-core) (setq lispm-auth-password-function #'read-passwd) (require 'lispm-auth-ui) (unless (eq lispm-auth-password-function #'read-passwd) (error \"Clobbered read-passwd: %S\" lispm-auth-password-function)))"))))
+    (with-temp-buffer
+      (should (zerop (call-process
+                      emacs nil (current-buffer) nil
+                      "-Q" "--batch" "-L" dir
+                      "--eval"
+                      "(progn (require 'lispm-auth-core) (require 'lispm-auth-ui) (unless (eq lispm-auth-password-function #'lispm-auth--read-password) (error \"Expected UI reader: %S\" lispm-auth-password-function)))"))))))
+
+(ert-deftest lispm-auth-test-terminal-mode-skips-dialog-on-password-read ()
+  "Terminal mode never spawns a GUI dialog frame during password reads."
+  (let ((dialog-called nil)
+        (frame-created nil)
+        (events (list ?a ?b 'return)))
+    (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _d) t))
+              ((symbol-function 'lispm-auth--call-in-window)
+               (lambda (fn) (setq dialog-called t) (funcall fn)))
+              ((symbol-function 'make-frame)
+               (lambda (&rest _) (setq frame-created t) (error "Unexpected make-frame"))))
+      (let ((noninteractive nil)
+            (lispm-auth-page-windowed t)
+            (lispm-auth-force-fullscreen nil)
+            (lispm-auth-terminal-mode-predicate (lambda () t))
+            (lispm-auth--page-show-function #'lispm-auth--page-show)
+            (lispm-auth--page-hide-function #'lispm-auth--page-hide)
+            (lispm-auth--page-event-function (lambda () (pop events))))
+        (cl-letf (((symbol-function 'lispm-auth--page-show) #'ignore)
+                  ((symbol-function 'lispm-auth--page-hide) #'ignore))
+          (should (equal (lispm-auth-read-password "LispM password: ") "ab"))
+          (should-not dialog-called)))
+      (let ((noninteractive nil)
+            (lispm-auth-terminal-mode-predicate (lambda () t))
+            (lispm-auth--page-show-function #'lispm-auth--page-show))
+        (should (eq (lispm-auth--call-in-window-1 (lambda () 'inline-ok))
+                    'inline-ok))
+        (should-not frame-created)))))
+
+(ert-deftest lispm-auth-test-secret-available-non-throwing-on-ipc-error ()
+  "IPC process send/EOF errors normalize to `lispm-auth-unavailable' and non-throwing nil."
+  (lispm-auth-test--with-service
+    (let ((lispm-auth--service-verified nil))
+      (cl-letf (((symbol-function 'process-send-string)
+                 (lambda (&rest _)
+                   (error "Process lispm-auth-service not running"))))
+        (should-error (lispm-auth--service "random") :type 'lispm-auth-unavailable)
+        (should-not lispm-auth--service-verified)
+        (should-not (lispm-auth-secret-available-p))))))
+
+(ert-deftest lispm-auth-test-start-apps-isolates-predicate-errors ()
+  "Host predicate errors are skipped for non-secret apps and caught for secret apps."
+  (lispm-auth-test--with-store
+    (let* ((hidden-called nil)
+           (terminal-called nil)
+           (lispm-auth-hidden-predicate
+            (lambda () (setq hidden-called t) (error "hidden predicate boom")))
+           (lispm-auth-terminal-mode-predicate
+            (lambda () (setq terminal-called t) (error "terminal predicate boom"))))
+      ;; App without secret declaration never invokes host predicates.
+      (should-not (lispm-auth-start-apps '(terminal)))
+      (should-not hidden-called)
+      (should-not terminal-called)
+      ;; App declaring secret use catches predicate errors and returns nil.
+      (should-not (lispm-auth-start-apps '(desktop)))
+      (should hidden-called)
+      (should-not (lispm-auth-start-apps '(lispm)))
+      (should terminal-called))))
+
+(ert-deftest lispm-auth-test-page-hide-clears-passwords-on-kill-buffer-hook-error ()
+  "Sensitive password strings are cleared even when `kill-buffer-hook' signals an error."
+  (let* ((buf (generate-new-buffer " *LispM Auth Kill Error Test*"))
+         (pw (copy-sequence "top-secret-password"))
+         (first (copy-sequence "first-secret-password"))
+         (page (list :buffer buf
+                     :password pw
+                     :first first
+                     :result nil
+                     :frame (selected-frame)
+                     :frame-parameters nil
+                     :window-configuration nil)))
+    (unwind-protect
+        (progn
+          (with-current-buffer buf
+            (add-hook 'kill-buffer-hook (lambda () (error "kill-buffer-hook boom")) nil t))
+          (should-error (lispm-auth--page-hide page) :type 'error)
+          (should (equal (plist-get page :password) ""))
+          (should-not (plist-get page :first))
+          (should-not (plist-get page :frame))
+          (should-not (plist-get page :frame-parameters))
+          (should-not (plist-get page :window-configuration))
+          (when (fboundp 'clear-string)
+            (should-not (equal pw "top-secret-password"))
+            (should-not (equal first "first-secret-password"))))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (setq-local kill-buffer-hook nil))
+        (kill-buffer buf)))))
+
+(ert-deftest lispm-auth-test-explicit-read-passwd-blocked-in-batch ()
+  "Explicit `read-passwd' never blocks on stdin in batch mode."
+  (lispm-auth-test--with-store
+    (let ((called nil)
+          (noninteractive t)
+          (lispm-auth-password-function #'read-passwd))
+      (cl-letf (((symbol-function 'read-passwd)
+                 (lambda (&rest _) (setq called t) "should-not-run")))
+        (should-not (lispm-auth-unlock))
+        (should-not (lispm-auth-start-apps '(desktop)))
+        (should-error (lispm-auth-change-password) :type 'user-error)
+        (should-not called)))))
+
+(ert-deftest lispm-auth-test-page-show-reveals-hidden-frame-in-fullscreen ()
+  "Full-screen `lispm-auth--page-show' reveals hidden or iconified frames and restores state."
+  (let* ((frame (selected-frame))
+         (revealed nil)
+         (iconified nil)
+         (restored-fringe nil)
+         (page (list :stage 'single :operation 'unlock :prompt "LispM password: "
+                     :buffer nil :frame nil :caller-frame nil
+                     :fringe-background nil :frame-parameters nil
+                     :window-configuration nil)))
+    (cl-letf (((symbol-function 'frame-visible-p) (lambda (_f) 'icon))
+              ((symbol-function 'make-frame-visible)
+               (lambda (f) (when (eq f frame) (setq revealed t))))
+              ((symbol-function 'iconify-frame)
+               (lambda (f) (when (eq f frame) (setq iconified t))))
+              ((symbol-function 'face-attribute)
+               (lambda (face attr &optional _f &rest _)
+                 (if (and (eq face 'fringe) (eq attr :background))
+                     "#123456"
+                   'unspecified)))
+              ((symbol-function 'set-face-attribute)
+               (lambda (face f &rest args)
+                 (when (and (eq face 'fringe) (eq f frame))
+                   (setq restored-fringe (plist-get args :background)))))
+              ((symbol-function 'lispm-auth--page-fill-frame) #'ignore)
+              ((symbol-function 'lispm-auth--page-redraw) #'ignore))
+      (let ((noninteractive nil)
+            (lispm-auth-page-windowed nil)
+            (lispm-auth-screen-frame-function nil))
+        (unwind-protect
+            (progn
+              (lispm-auth--page-show page)
+              (should revealed)
+              (should (equal (assq 'visibility (plist-get page :frame-parameters))
+                             '(visibility . icon)))
+              (should (equal (plist-get page :fringe-background) "#123456"))
+              (lispm-auth--page-hide page)
+              (should iconified)
+              (should (equal restored-fringe "#123456"))
+              (should-not (plist-get page :fringe-background)))
+          (when (buffer-live-p (plist-get page :buffer))
+            (kill-buffer (plist-get page :buffer))))))))
+
+(ert-deftest lispm-auth-test-page-hide-restores-caller-frame ()
+  "Switching to a visible host screen frame restores caller frame and temp buffer on hide."
+  (let* ((caller (selected-frame))
+         (selected-frames nil)
+         (screen 'visible-host-screen)
+         (page (list :stage 'single :operation 'unlock :prompt "LispM password: "
+                     :buffer nil :frame nil :caller-frame nil :caller-buffer nil
+                     :hidden-descendants nil :fringe-background nil
+                     :frame-parameters nil :window-configuration nil)))
+    (cl-letf (((symbol-function 'framep)
+               (lambda (f) (or (eq f caller) (eq f screen))))
+              ((symbol-function 'frame-live-p)
+               (lambda (f) (or (eq f caller) (eq f screen))))
+              ((symbol-function 'frame-parent) (lambda (_f) nil))
+              ((symbol-function 'frame-visible-p)
+               (lambda (f) (if (eq f screen) t nil)))
+              ((symbol-function 'frame-parameter) (lambda (_f _p) 0))
+              ((symbol-function 'set-frame-parameter) #'ignore)
+              ((symbol-function 'face-attribute) (lambda (&rest _) 'unspecified))
+              ((symbol-function 'set-face-attribute) #'ignore)
+              ((symbol-function 'select-frame)
+               (lambda (f &optional _norecord) (push f selected-frames)))
+              ((symbol-function 'lispm-auth--page-fill-frame) #'ignore)
+              ((symbol-function 'lispm-auth--page-redraw) #'ignore))
+      (let ((noninteractive nil)
+            (lispm-auth-page-windowed nil)
+            (lispm-auth-screen-frame-function (lambda () screen)))
+        (with-temp-buffer
+          (let ((temp-buf (current-buffer)))
+            (unwind-protect
+                (progn
+                  (lispm-auth--page-show page)
+                  (should (eq (plist-get page :frame) screen))
+                  (should (eq (plist-get page :caller-frame) caller))
+                  (should (eq (plist-get page :caller-buffer) temp-buf))
+                  (should (eq (car selected-frames) screen))
+                  (set-buffer (get-buffer-create "*scratch*"))
+                  (cl-letf (((symbol-function 'selected-frame) (lambda () screen)))
+                    (lispm-auth--page-hide page))
+                  (should (eq (car selected-frames) caller))
+                  (should (eq (current-buffer) temp-buf))
+                  (should-not (plist-get page :caller-frame))
+                  (should-not (plist-get page :caller-buffer)))
+              (when (buffer-live-p (plist-get page :buffer))
+                (kill-buffer (plist-get page :buffer))))))))))
+
+(ert-deftest lispm-auth-test-page-show-ancestor-visibility-and-descendants ()
+  "Child under hidden root resolves to root, hides visible (not icon) descendants, and restores."
+  (let* ((root 'root-hidden)
+         (child 'child-under-hidden)
+         (descendant 'descendant-visible)
+         (icon-descendant 'descendant-icon)
+         (selected-frames nil)
+         (revealed-frames nil)
+         (visibility-log nil)
+         (restored-root-vis nil)
+         (page (list :stage 'single :operation 'unlock :prompt "LispM password: "
+                     :buffer nil :frame nil :caller-frame nil :caller-buffer nil
+                     :hidden-descendants nil :fringe-background nil
+                     :frame-parameters nil :window-configuration nil)))
+    (cl-letf (((symbol-function 'framep)
+               (lambda (f) (memq f (list root child descendant icon-descendant))))
+              ((symbol-function 'frame-live-p)
+               (lambda (f) (memq f (list root child descendant icon-descendant))))
+              ((symbol-function 'frame-parent)
+               (lambda (f)
+                 (if (memq f (list child descendant icon-descendant)) root nil)))
+              ((symbol-function 'frame-visible-p)
+               (lambda (f)
+                 (cond ((eq f root) nil)
+                       ((eq f icon-descendant) 'icon)
+                       (t t))))
+              ((symbol-function 'frame-list)
+               (lambda () (list root child descendant icon-descendant)))
+              ((symbol-function 'selected-frame) (lambda () child))
+              ((symbol-function 'select-frame)
+               (lambda (f &optional _norecord) (push f selected-frames)))
+              ((symbol-function 'frame-parameter) (lambda (_f _p) 0))
+              ((symbol-function 'set-frame-parameter)
+               (lambda (f p v)
+                 (when (and (eq f root) (eq p 'visibility))
+                   (setq restored-root-vis (cons p v)))))
+              ((symbol-function 'face-attribute) (lambda (&rest _) 'unspecified))
+              ((symbol-function 'set-face-attribute) #'ignore)
+              ((symbol-function 'make-frame-visible)
+               (lambda (f) (push f revealed-frames)))
+              ((symbol-function 'lispm-auth--safe-frame-visibility)
+               (lambda (f vis) (push (cons f vis) visibility-log)))
+              ((symbol-function 'lispm-auth--page-fill-frame) #'ignore)
+              ((symbol-function 'lispm-auth--page-redraw) #'ignore))
+      ;; Child under hidden root is NOT effectively visible.
+      (should-not (lispm-auth--frame-effectively-visible-p child))
+      ;; Visible descendants exclude iconified (`icon') frames.
+      (should (equal (lispm-auth--visible-descendant-frames root)
+                     (list child descendant)))
+      ;; Selecting child under hidden root resolves to root, hides visible descendants,
+      ;; reveals root, and restores descendants, root visibility, and child frame on hide.
+      (let ((noninteractive nil)
+            (lispm-auth-page-windowed nil)
+            (lispm-auth-screen-frame-function nil))
+        (unwind-protect
+            (progn
+              (lispm-auth--page-show page)
+              (should (eq (plist-get page :frame) root))
+              (should (eq (plist-get page :caller-frame) child))
+              (should (equal revealed-frames (list root)))
+              (should (equal (plist-get page :hidden-descendants) (list child descendant)))
+              (should-not (memq icon-descendant (plist-get page :hidden-descendants)))
+              (cl-letf (((symbol-function 'selected-frame) (lambda () root)))
+                (lispm-auth--page-hide page))
+              (should (equal restored-root-vis '(visibility . nil)))
+              (should (eq (car selected-frames) child))
+              (should (member (cons descendant t) visibility-log))
+              (should-not (plist-get page :hidden-descendants)))
+          (when (buffer-live-p (plist-get page :buffer))
+            (kill-buffer (plist-get page :buffer))))))))
 
 (provide 'lispm-auth-test)
 ;;; lispm-auth-test.el ends here

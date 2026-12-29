@@ -560,10 +560,45 @@ When ZERO-MARGINS is non-nil, zero the selected window's fringes and margins."
       (delete-other-windows (selected-window))))
   (redisplay t))
 
+(defun lispm-auth--frame-effectively-visible-p (frame)
+  "Return non-nil when FRAME and every ancestor frame are visibly shown."
+  (when (and (framep frame) (frame-live-p frame))
+    (let ((current frame)
+          (seen nil)
+          (visible t))
+      (while (and visible current (not (memq current seen)))
+        (push current seen)
+        (if (and (frame-live-p current)
+                 (eq (frame-visible-p current) t))
+            (setq current (frame-parent current))
+          (setq visible nil)))
+      visible)))
+
+(defun lispm-auth--root-frame (frame)
+  "Return the top-level root ancestor frame of FRAME."
+  (let ((current frame)
+        (seen (list frame))
+        (parent (and (framep frame) (frame-live-p frame) (frame-parent frame))))
+    (while (and parent (frame-live-p parent) (not (memq parent seen)))
+      (push parent seen)
+      (setq current parent
+            parent (frame-parent parent)))
+    current))
+
+(defun lispm-auth--page-hide-descendants (page frame)
+  "Hide visible descendant frames of FRAME and record them on PAGE."
+  (when (and (framep frame) (frame-live-p frame))
+    (let ((descendants (lispm-auth--visible-descendant-frames frame)))
+      (when descendants
+        (plist-put page :hidden-descendants descendants)
+        (dolist (child (reverse descendants))
+          (lispm-auth--safe-frame-visibility child nil))))))
+
 (defun lispm-auth--page-show (page)
   "Show PAGE, where the page that asks for a password belongs.
 Windowed pages keep the frame's size and place; full-screen pages hide
 chrome bars while open and restore them on close."
+  (plist-put page :caller-buffer (current-buffer))
   (let ((buffer (get-buffer-create " *LispM Password*")))
     (with-current-buffer buffer
       (lispm-auth-page-mode)
@@ -574,29 +609,67 @@ chrome bars while open and restore them on close."
       (let ((frame (selected-frame)))
         (cond
          ((lispm-auth--page-windowed-p page)
-          (setf (plist-get page :frame) frame
-                (plist-get page :window-configuration)
-                (current-window-configuration frame)
-                (plist-get page :frame-parameters)
-                (append
-                 (mapcar (lambda (parameter)
-                           (cons parameter (frame-parameter frame parameter)))
-                         '(background-color foreground-color))
-                 (unless (frame-visible-p frame)
-                   (set-frame-parameter frame 'visibility t)
-                   '((visibility . nil)))))
+          (when (and (framep frame)
+                     (frame-live-p frame)
+                     (not (lispm-auth--frame-effectively-visible-p frame)))
+            (let ((root (lispm-auth--root-frame frame)))
+              (unless (eq root frame)
+                (plist-put page :caller-frame frame)
+                (select-frame root)
+                (setq frame root))))
+          (let* ((real-frame-p (and (framep frame) (frame-live-p frame)))
+                 (vis (frame-visible-p frame)))
+            (plist-put page :fringe-background
+                       (and real-frame-p (face-attribute 'fringe :background frame)))
+            (setf (plist-get page :frame) frame
+                  (plist-get page :window-configuration)
+                  (current-window-configuration frame)
+                  (plist-get page :frame-parameters)
+                  (append
+                   (mapcar (lambda (parameter)
+                             (cons parameter (frame-parameter frame parameter)))
+                           '(background-color foreground-color))
+                   (unless (eq vis t)
+                     (lispm-auth--page-hide-descendants page frame)
+                     (if (eq vis 'icon)
+                         (make-frame-visible frame)
+                       (set-frame-parameter frame 'visibility t))
+                     (list (cons 'visibility vis))))))
           (lispm-auth--page-fill-frame frame buffer))
          (t
-          (setf (plist-get page :frame) frame
-                (plist-get page :window-configuration)
-                (current-window-configuration)
-                (plist-get page :frame-parameters)
-                (mapcar (lambda (parameter)
-                          (cons parameter (frame-parameter frame parameter)))
-                        '(menu-bar-lines tool-bar-lines tab-bar-lines)))
-          (when (frame-live-p frame)
-            (dolist (parameter '(menu-bar-lines tool-bar-lines tab-bar-lines))
-              (set-frame-parameter frame parameter 0)))
+          (when (and (framep frame)
+                     (frame-live-p frame)
+                     (not (lispm-auth--frame-effectively-visible-p frame)))
+            (let* ((screen (lispm-auth--screen-frame))
+                   (target (if (lispm-auth--frame-effectively-visible-p screen)
+                               screen
+                             (lispm-auth--root-frame frame))))
+              (unless (eq target frame)
+                (plist-put page :caller-frame frame)
+                (select-frame target)
+                (setq frame target))))
+          (let* ((real-frame-p (and (framep frame) (frame-live-p frame)))
+                 (vis (if real-frame-p (frame-visible-p frame) t))
+                 (needs-reveal (and real-frame-p
+                                    (not (lispm-auth--frame-effectively-visible-p frame)))))
+            (plist-put page :fringe-background
+                       (and real-frame-p (face-attribute 'fringe :background frame)))
+            (setf (plist-get page :frame) frame
+                  (plist-get page :window-configuration)
+                  (current-window-configuration)
+                  (plist-get page :frame-parameters)
+                  (append
+                   (mapcar (lambda (parameter)
+                             (cons parameter (frame-parameter frame parameter)))
+                           '(menu-bar-lines tool-bar-lines tab-bar-lines))
+                   (when (and needs-reveal (not (eq vis t)))
+                     (list (cons 'visibility vis)))))
+            (when (frame-live-p frame)
+              (when needs-reveal
+                (lispm-auth--page-hide-descendants page frame)
+                (make-frame-visible frame))
+              (dolist (parameter '(menu-bar-lines tool-bar-lines tab-bar-lines))
+                (set-frame-parameter frame parameter 0))))
           (lispm-auth--page-fill-frame frame buffer t)))))
     (lispm-auth--page-redraw page)))
 
@@ -607,31 +680,65 @@ chrome bars while open and restore them on close."
   (let ((buffer (plist-get page :buffer))
         (configuration (plist-get page :window-configuration))
         (frame (plist-get page :frame))
+        (caller-frame (plist-get page :caller-frame))
+        (caller-buffer (plist-get page :caller-buffer))
+        (hidden-descendants (plist-get page :hidden-descendants))
+        (fringe-bg (plist-get page :fringe-background))
         (parameters (plist-get page :frame-parameters)))
-    (when (frame-live-p frame)
-      (dolist (parameter parameters)
+    (unwind-protect
+        (progn
+          (when (frame-live-p frame)
+            (when (and fringe-bg (framep frame))
+              (condition-case nil
+                  (set-face-attribute 'fringe frame :background fringe-bg)
+                (error nil)))
+            (dolist (parameter parameters)
+              (condition-case nil
+                  (if (and (eq (car parameter) 'visibility)
+                           (eq (cdr parameter) 'icon))
+                      (iconify-frame frame)
+                    (set-frame-parameter frame (car parameter) (cdr parameter)))
+                (error nil))))
+          (when (window-configuration-p configuration)
+            (condition-case nil
+                (set-window-configuration configuration)
+              (error nil)))
+          (when (buffer-live-p buffer)
+            (kill-buffer buffer)))
+      (dolist (child hidden-descendants)
+        (when (and (framep child) (frame-live-p child))
+          (condition-case nil
+              (lispm-auth--safe-frame-visibility child t)
+            (error nil))))
+      (when (and caller-frame
+                 (frame-live-p caller-frame)
+                 (not (eq caller-frame (selected-frame))))
         (condition-case nil
-            (set-frame-parameter frame (car parameter) (cdr parameter))
-          (error nil))))
-    (when (window-configuration-p configuration)
-      (condition-case nil
-          (set-window-configuration configuration)
-        (error nil)))
-    (when (buffer-live-p buffer)
-      (kill-buffer buffer))
-    (dolist (key '(:password :first))
-      (let ((value (plist-get page key)))
-        ;; `:result' is the very string `lispm-auth--page-read' returns,
-        ;; and the store is encrypted with it once the page is gone:
-        ;; clearing it here would answer with NUL characters.
-        (when (and (stringp value) (> (length value) 0)
-                   (not (eq value (plist-get page :result))))
-          (lispm-auth--clear-string value))))
-    (setf (plist-get page :password) ""
-          (plist-get page :first) nil
-          (plist-get page :frame) nil
-          (plist-get page :frame-parameters) nil
-          (plist-get page :window-configuration) nil)))
+            (select-frame caller-frame)
+          (error nil)))
+      (when (and caller-buffer (buffer-live-p caller-buffer))
+        (set-buffer caller-buffer))
+      (dolist (key '(:password :first))
+        (let ((value (plist-get page key)))
+          ;; `:result' is the very string `lispm-auth--page-read' returns,
+          ;; and the store is encrypted with it once the page is gone:
+          ;; clearing it here would answer with NUL characters.
+          (when (and (stringp value) (> (length value) 0)
+                     (not (eq value (plist-get page :result))))
+            (lispm-auth--clear-string value))))
+      (setf (plist-get page :password) ""
+            (plist-get page :first) nil
+            (plist-get page :frame) nil
+            (plist-get page :frame-parameters) nil
+            (plist-get page :window-configuration) nil)
+      (when (plist-member page :caller-frame)
+        (plist-put page :caller-frame nil))
+      (when (plist-member page :caller-buffer)
+        (plist-put page :caller-buffer nil))
+      (when (plist-member page :hidden-descendants)
+        (plist-put page :hidden-descendants nil))
+      (when (plist-member page :fringe-background)
+        (plist-put page :fringe-background nil)))))
 
 (defalias 'lispm-auth-page-hide #'lispm-auth--page-hide)
 
@@ -756,6 +863,10 @@ PROMPT is the field prompt, CONFIRM non-nil asks twice, MESSAGE is shown below."
                     :done nil
                     :buffer nil
                     :frame nil
+                    :caller-frame nil
+                    :caller-buffer nil
+                    :hidden-descendants nil
+                    :fringe-background nil
                     :frame-parameters nil
                     :slide nil
                     :window-configuration nil)))
@@ -781,6 +892,7 @@ password, or nil when Escape was pressed."
   (if (and (not noninteractive)
            (display-graphic-p)
            (not lispm-auth-force-fullscreen)
+           (not (lispm-auth--terminal-mode-p))
            (eq lispm-auth--page-show-function #'lispm-auth--page-show)
            (not (lispm-auth--dialog-frame-p (selected-frame)))
            (or lispm-auth-page-windowed
@@ -806,8 +918,9 @@ which cannot ask."
 
 (defalias 'lispm-auth-read-password #'lispm-auth--read-password)
 
-(when (eq lispm-auth-password-function #'read-passwd)
-  (setq lispm-auth-password-function #'lispm-auth--read-password))
+(unless (featurep 'lispm-auth-ui)
+  (when (eq lispm-auth-password-function #'lispm-auth--default-password-reader)
+    (setq lispm-auth-password-function #'lispm-auth--read-password)))
 
 (provide 'lispm-auth-ui)
 ;;; lispm-auth-ui.el ends here

@@ -671,7 +671,9 @@ PARENT is the parent frame or nil; SCREEN-W and SCREEN-H give centering bounds."
   "Open a 520x240 dialog frame on a graphical display and call FUNCTION in it."
   (if (or noninteractive
           (not (display-graphic-p))
-          (eq lispm-auth-password-function #'read-passwd)
+          (lispm-auth--terminal-mode-p)
+          (memq lispm-auth-password-function
+                '(read-passwd lispm-auth--default-password-reader))
           (and (boundp 'lispm-auth--page-show-function)
                (not (eq lispm-auth--page-show-function #'lispm-auth--page-show)))
           (lispm-auth--dialog-frame-p (selected-frame)))
@@ -768,7 +770,7 @@ child frames on restore."
           (seq-sort-by #'car #'<
                        (seq-keep (lambda (f)
                                    (when-let* (((frame-live-p f))
-                                               ((frame-visible-p f))
+                                               ((eq (frame-visible-p f) t))
                                                (depth (lispm-auth--frame-depth-under
                                                        f screen)))
                                      (cons depth f)))
@@ -801,8 +803,11 @@ Return non-nil when the store is open, nil when the user gave no password."
               (lispm-auth--safe-frame-visibility child t)))
         (lispm-auth-unlock)))))
 
-(setq lispm-auth-unlock-window-function #'lispm-auth-unlock-window
-      lispm-auth-unlock-fullscreen-function #'lispm-auth-unlock-fullscreen)
+(unless (featurep 'lispm-auth-window)
+  (unless lispm-auth-unlock-window-function
+    (setq lispm-auth-unlock-window-function #'lispm-auth-unlock-window))
+  (unless lispm-auth-unlock-fullscreen-function
+    (setq lispm-auth-unlock-fullscreen-function #'lispm-auth-unlock-fullscreen)))
 
 (provide 'lispm-auth-window)
 ;;; lispm-auth-window.el ends here
