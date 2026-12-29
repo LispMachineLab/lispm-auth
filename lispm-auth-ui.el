@@ -574,6 +574,26 @@ When ZERO-MARGINS is non-nil, zero the selected window's fringes and margins."
           (setq visible nil)))
       visible)))
 
+(defun lispm-auth--root-frame (frame)
+  "Return the top-level root ancestor frame of FRAME."
+  (let ((current frame)
+        (seen (list frame))
+        (parent (and (framep frame) (frame-live-p frame) (frame-parent frame))))
+    (while (and parent (frame-live-p parent) (not (memq parent seen)))
+      (push parent seen)
+      (setq current parent
+            parent (frame-parent parent)))
+    current))
+
+(defun lispm-auth--page-hide-descendants (page frame)
+  "Hide visible descendant frames of FRAME and record them on PAGE."
+  (when (and (framep frame) (frame-live-p frame))
+    (let ((descendants (lispm-auth--visible-descendant-frames frame)))
+      (when descendants
+        (plist-put page :hidden-descendants descendants)
+        (dolist (child (reverse descendants))
+          (lispm-auth--safe-frame-visibility child nil))))))
+
 (defun lispm-auth--page-show (page)
   "Show PAGE, where the page that asks for a password belongs.
 Windowed pages keep the frame's size and place; full-screen pages hide
@@ -589,6 +609,14 @@ chrome bars while open and restore them on close."
       (let ((frame (selected-frame)))
         (cond
          ((lispm-auth--page-windowed-p page)
+          (when (and (framep frame)
+                     (frame-live-p frame)
+                     (not (lispm-auth--frame-effectively-visible-p frame)))
+            (let ((root (lispm-auth--root-frame frame)))
+              (unless (eq root frame)
+                (plist-put page :caller-frame frame)
+                (select-frame root)
+                (setq frame root))))
           (let* ((real-frame-p (and (framep frame) (frame-live-p frame)))
                  (vis (frame-visible-p frame)))
             (plist-put page :fringe-background
@@ -602,21 +630,24 @@ chrome bars while open and restore them on close."
                              (cons parameter (frame-parameter frame parameter)))
                            '(background-color foreground-color))
                    (unless (eq vis t)
+                     (lispm-auth--page-hide-descendants page frame)
                      (if (eq vis 'icon)
                          (make-frame-visible frame)
                        (set-frame-parameter frame 'visibility t))
                      (list (cons 'visibility vis))))))
           (lispm-auth--page-fill-frame frame buffer))
          (t
-          (let ((screen (and (framep frame)
-                             (frame-live-p frame)
-                             (not (lispm-auth--frame-effectively-visible-p frame))
-                             (lispm-auth--screen-frame))))
-            (when (lispm-auth--frame-effectively-visible-p screen)
-              (unless (eq screen frame)
-                (plist-put page :caller-frame frame))
-              (select-frame screen)
-              (setq frame screen)))
+          (when (and (framep frame)
+                     (frame-live-p frame)
+                     (not (lispm-auth--frame-effectively-visible-p frame)))
+            (let* ((screen (lispm-auth--screen-frame))
+                   (target (if (lispm-auth--frame-effectively-visible-p screen)
+                               screen
+                             (lispm-auth--root-frame frame))))
+              (unless (eq target frame)
+                (plist-put page :caller-frame frame)
+                (select-frame target)
+                (setq frame target))))
           (let* ((real-frame-p (and (framep frame) (frame-live-p frame)))
                  (vis (if real-frame-p (frame-visible-p frame) t))
                  (needs-reveal (and real-frame-p
@@ -635,11 +666,7 @@ chrome bars while open and restore them on close."
                      (list (cons 'visibility vis)))))
             (when (frame-live-p frame)
               (when needs-reveal
-                (let ((descendants (lispm-auth--visible-descendant-frames frame)))
-                  (when descendants
-                    (plist-put page :hidden-descendants descendants)
-                    (dolist (child (reverse descendants))
-                      (lispm-auth--safe-frame-visibility child nil))))
+                (lispm-auth--page-hide-descendants page frame)
                 (make-frame-visible frame))
               (dolist (parameter '(menu-bar-lines tool-bar-lines tab-bar-lines))
                 (set-frame-parameter frame parameter 0))))

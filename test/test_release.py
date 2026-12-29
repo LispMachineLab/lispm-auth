@@ -197,6 +197,17 @@ class ReleaseTests(unittest.TestCase):
             [emacs, "-Q", "--batch", "-L", str(extracted), "--eval", mixed_expr],
             capture_output=True, text=True, check=True, timeout=30,
         )
+        # 4. Version mismatch guard: preloading an incompatible `lispm-auth-service'
+        # before loading the generated bundle must fail loudly instead of silently
+        # running with mismatched service pins.
+        mismatch = subprocess.run(
+            [emacs, "-Q", "--batch", "-L", str(ROOT), "-L", str(isolated),
+             "--eval", "(progn (require 'lispm-auth-service) (load (expand-file-name \"lispm-auth.el\" "
+             + json.dumps(str(isolated)) + ") nil t))"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn("incompatible with preloaded lispm-auth-service", mismatch.stderr)
 
     def test_official_platform_sets_and_workflow_agree(self):
         packaging = load("package-service")

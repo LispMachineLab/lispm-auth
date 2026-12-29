@@ -770,7 +770,7 @@ child frames on restore."
           (seq-sort-by #'car #'<
                        (seq-keep (lambda (f)
                                    (when-let* (((frame-live-p f))
-                                               ((frame-visible-p f))
+                                               ((eq (frame-visible-p f) t))
                                                (depth (lispm-auth--frame-depth-under
                                                        f screen)))
                                      (cons depth f)))

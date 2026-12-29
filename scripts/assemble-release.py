@@ -128,12 +128,19 @@ def stamp_client(text, version, pins, modules=None):
         feature = name[:-3]
         body = _module_code_body(name, modules[name])
         bodies.append(body)
-        sections.append(
+        section = (
             f";;;; Embedded module: {name}\n\n"
             f"(unless (featurep '{feature})\n"
             + body
             + "\n)"
         )
+        if feature == "lispm-auth-service":
+            section += (
+                f'\n\n(unless (equal lispm-auth-service-version "{version}")\n'
+                f'  (error "LispM Auth client bundle %s is incompatible with preloaded lispm-auth-service %s"\n'
+                f'         "{version}" lispm-auth-service-version))'
+            )
+        sections.append(section)
     header = text[:code_match.end()]
     marker = "\n;; Generated self-contained LispM Auth client bundle.\n\n"
     decls = _collect_compile_decls(bodies)
