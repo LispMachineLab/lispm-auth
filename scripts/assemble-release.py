@@ -166,8 +166,8 @@ def validate_sources(path, platform, dependencies):
 
 
 def assemble(inputs, output, source, version, commit):
-    if not re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
-        raise ValueError("Release version must be vMAJOR.MINOR.PATCH")
+    if not re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-beta\.(?:0|[1-9][0-9]*))?", version):
+        raise ValueError("Release version must be vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-beta.N")
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("Full source commit required")
     if output.exists():
