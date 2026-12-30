@@ -10,7 +10,7 @@ import sys
 def verify(root):
     manifest = json.loads((root / "RELEASE-MANIFEST.json").read_text())
     version = manifest["version"]
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", version):
+    if not re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-beta\.(?:0|[1-9][0-9]*))?", version):
         raise ValueError("Invalid release version")
     platforms = {"darwin-arm64", "linux-x86_64", "linux-arm64"}
     if set(manifest["service_sha256"]) != platforms:
