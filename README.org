@@ -1,4 +1,7 @@
 #+title: LispM Auth
+#+startup: content
+
+#+HTML: <p align="center"><a href="https://lispm.ai">Website</a> · <a href="https://github.com/LispMachineLab/lispm">LispM</a> · <a href="https://github.com/LispMachineLab/lispm-agent">LispM Agent</a> · <a href="https://github.com/LispMachineLab/lispm-desktop">LispM Desktop</a></p>
 
 LispM's secrets, encrypted and opened with a password, for any Emacs 30.1 or later: the store LispM
 and LispM Desktop keep their API keys in, and the declarations that say which applications use
